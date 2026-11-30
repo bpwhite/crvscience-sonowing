@@ -26,7 +26,8 @@ use rayon::prelude::*;
 use sonowing::call_extractor::{extract_calls, DetectionMode, DetectorConfig, TaxonDomain};
 use sonowing::dsp::{compute_stft, StftConfig};
 use sonowing::exporters::{
-    csv_escape, export_classifier_diagnostic_files, write_calls_csv, write_raven_selection_table,
+    build_recording_inspection_report, csv_escape, export_classifier_diagnostic_files,
+    export_recording_inspection_json, write_calls_csv, write_raven_selection_table,
 };
 use sonowing::gui::{load_any_bioacoustic_path, render_headless_screenshot, SonoWingApp};
 use sonowing::harmonic_tracker::analyze_harmonic_stacks;
@@ -88,6 +89,9 @@ enum Commands {
         /// Optional output path for NABat/Avian RFC 4180 summary CSV.
         #[arg(long)]
         csv_out: Option<PathBuf>,
+        /// Optional output path for full structured bioacoustic inspection JSON (bouts, IPI CV, band budget, calls, harmonics, clusters, GUANO).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
         /// Persist inspected session to SQLite WAL database.
         #[arg(long)]
         save_slot: Option<String>,
@@ -236,6 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snr_db,
             raven_out,
             csv_out,
+            json_out,
             save_slot,
         }) => {
             run_inspect(
@@ -243,6 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 snr_db,
                 raven_out.as_deref(),
                 csv_out.as_deref(),
+                json_out.as_deref(),
                 save_slot.as_deref(),
                 &cli.db,
             )?;
@@ -407,6 +413,7 @@ fn run_inspect(
     snr_db: f32,
     raven_out: Option<&Path>,
     csv_out: Option<&Path>,
+    json_out: Option<&Path>,
     save_slot: Option<&str>,
     db_path: &Path,
 ) -> Result<(), String> {
@@ -505,6 +512,25 @@ fn run_inspect(
         )
         .map_err(|e| format!("Failed writing CSV: {e}"))?;
         println!("Wrote NABat/Avian summary CSV   -> {}", cp.display());
+    }
+    if let Some(jp) = json_out {
+        let report = build_recording_inspection_report(
+            &rec.source_name,
+            rec.sample_rate_hz,
+            rec.duration_s(),
+            rec.guano.as_ref(),
+            &spec,
+            &calls,
+            &harmonics,
+            &clusters,
+            &idx,
+        );
+        export_recording_inspection_json(jp, &report)?;
+        println!(
+            "Wrote inspection JSON ({} bouts) -> {}",
+            report.bouts.len(),
+            jp.display()
+        );
     }
     if let Some(slot) = save_slot {
         let repo = SonoWingRepository::open(db_path)?;

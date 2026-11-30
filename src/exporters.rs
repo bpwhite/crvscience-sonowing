@@ -23,7 +23,7 @@
 use crate::call_extractor::{
     extract_calls, BehavioralPhase, DetectedCallEvent, DetectionMode, DetectorConfig, TaxonDomain,
 };
-use crate::dsp::{compute_stft, StftConfig};
+use crate::dsp::{compute_stft, Spectrogram, StftConfig};
 use crate::harmonic_tracker::HarmonicStackProfile;
 use crate::mfcc_cluster::RepertoireClusterReport;
 use crate::soundscape_indices::SoundscapeIndices;
@@ -667,6 +667,283 @@ pub fn export_classifier_diagnostic_files(
     Ok((json_path, csv_path, report))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallSequenceBout {
+    pub bout_id: usize,
+    pub begin_time_s: f64,
+    pub end_time_s: f64,
+    pub duration_ms: f64,
+    pub call_count: usize,
+    pub mean_ipi_ms: Option<f64>,
+    pub ipi_cv: Option<f64>,
+    pub pulse_rate_hz: f64,
+    pub has_feeding_buzz: bool,
+    pub dominant_phase: String,
+    pub dominant_species_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcousticBandEnergyBudget {
+    pub anthro_lt_2khz_share: f64,
+    pub avian_2_to_12khz_share: f64,
+    pub low_bat_16_to_60khz_share: f64,
+    pub high_bat_gt_60khz_share: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingInspectionReport {
+    pub schema_version: String,
+    pub source_name: String,
+    pub sample_rate_hz: u32,
+    pub nyquist_khz: f64,
+    pub duration_s: f64,
+    pub total_calls: usize,
+    pub bat_calls: usize,
+    pub bird_calls: usize,
+    pub feeding_buzz_calls: usize,
+    pub mean_ipi_ms: Option<f64>,
+    pub ipi_cv: Option<f64>,
+    pub mean_pulse_rate_hz: f64,
+    pub bouts: Vec<CallSequenceBout>,
+    pub band_energy_budget: AcousticBandEnergyBudget,
+    pub guano: Option<GuanoMetadata>,
+    pub soundscape_indices: SoundscapeIndices,
+    pub cluster_report: RepertoireClusterReport,
+    pub harmonic_profiles: Vec<HarmonicStackProfile>,
+    pub detected_calls: Vec<DetectedCallEvent>,
+}
+
+fn mean_and_cv(vals: &[f64]) -> (Option<f64>, Option<f64>) {
+    if vals.is_empty() {
+        return (None, None);
+    }
+    let n = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / n;
+    if vals.len() < 2 || mean <= 1e-9 {
+        return (Some(mean), None);
+    }
+    let var = vals
+        .iter()
+        .map(|&v| (v - mean).powi(2))
+        .sum::<f64>()
+        / ((vals.len() - 1) as f64);
+    (Some(mean), Some(var.sqrt() / mean))
+}
+
+/// Groups time-ordered call detections into foraging/vocalization bouts separated by at most
+/// `max_gap_ms` silence, computing per-bout IPI statistics, CV, pulse repetition rate, and buzz flags.
+pub fn analyze_call_bouts(
+    events: &[DetectedCallEvent],
+    max_gap_ms: f64,
+) -> Vec<CallSequenceBout> {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let gap_limit_s = (max_gap_ms.max(25.0)) * 0.001;
+    let mut sorted: Vec<&DetectedCallEvent> = events.iter().collect();
+    sorted.sort_by(|a, b| a.begin_time_s.total_cmp(&b.begin_time_s));
+
+    let mut groups: Vec<Vec<&DetectedCallEvent>> = Vec::new();
+    let mut cur: Vec<&DetectedCallEvent> = vec![sorted[0]];
+    for &ev in sorted.iter().skip(1) {
+        let prev_end = cur.last().map(|p| p.end_time_s).unwrap_or(ev.begin_time_s);
+        if ev.begin_time_s - prev_end <= gap_limit_s {
+            cur.push(ev);
+        } else {
+            groups.push(cur);
+            cur = vec![ev];
+        }
+    }
+    groups.push(cur);
+
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(idx, grp)| {
+            let begin_time_s = grp.first().map(|e| e.begin_time_s).unwrap_or(0.0);
+            let end_time_s = grp
+                .iter()
+                .map(|e| e.end_time_s)
+                .fold(begin_time_s, f64::max);
+            let duration_ms = ((end_time_s - begin_time_s) * 1000.0).max(1.0);
+            let mut ipis = Vec::with_capacity(grp.len().saturating_sub(1));
+            for win in grp.windows(2) {
+                let dt_ms = (win[1].begin_time_s - win[0].begin_time_s) * 1000.0;
+                if dt_ms > 0.0 {
+                    ipis.push(dt_ms);
+                }
+            }
+            let (mean_ipi_ms, ipi_cv) = mean_and_cv(&ipis);
+            let pulse_rate_hz = if grp.len() >= 2 && end_time_s > begin_time_s {
+                (grp.len() as f64) / (end_time_s - begin_time_s)
+            } else {
+                0.0
+            };
+            let has_feeding_buzz = grp
+                .iter()
+                .any(|e| e.phase == BehavioralPhase::TerminalFeedingBuzz);
+
+            let mut phase_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut spp_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for e in &grp {
+                *phase_counts
+                    .entry(e.phase.label().to_string())
+                    .or_insert(0) += 1;
+                *spp_counts
+                    .entry(e.primary_code().to_string())
+                    .or_insert(0) += 1;
+            }
+            let dominant_phase = phase_counts
+                .into_iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| "Unknown".to_string());
+            let dominant_species_code = spp_counts
+                .into_iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| "UNID".to_string());
+
+            CallSequenceBout {
+                bout_id: idx + 1,
+                begin_time_s,
+                end_time_s,
+                duration_ms,
+                call_count: grp.len(),
+                mean_ipi_ms,
+                ipi_cv,
+                pulse_rate_hz,
+                has_feeding_buzz,
+                dominant_phase,
+                dominant_species_code,
+            }
+        })
+        .collect()
+}
+
+/// Computes fractional spectral energy distribution across four bioacoustic / anthropogenic bands.
+pub fn compute_acoustic_band_budget(spec: &Spectrogram) -> AcousticBandEnergyBudget {
+    if spec.num_frames == 0 || spec.num_bins < 2 {
+        return AcousticBandEnergyBudget {
+            anthro_lt_2khz_share: 0.0,
+            avian_2_to_12khz_share: 0.0,
+            low_bat_16_to_60khz_share: 0.0,
+            high_bat_gt_60khz_share: 0.0,
+        };
+    }
+    let bin_hz = spec.sample_rate_hz as f64 / spec.fft_size as f64;
+    let mut anthro = 0.0_f64;
+    let mut avian = 0.0_f64;
+    let mut low_bat = 0.0_f64;
+    let mut high_bat = 0.0_f64;
+    let mut total = 0.0_f64;
+
+    for b in 1..spec.num_bins {
+        let freq_hz = b as f64 * bin_hz;
+        let mut p_sum = 0.0_f64;
+        for f in 0..spec.num_frames {
+            let m = spec.mag_grid[f * spec.num_bins + b] as f64;
+            p_sum += m * m;
+        }
+        total += p_sum;
+        if freq_hz < 2_000.0 {
+            anthro += p_sum;
+        } else if freq_hz <= 12_000.0 {
+            avian += p_sum;
+        } else if freq_hz >= 16_000.0 && freq_hz <= 60_000.0 {
+            low_bat += p_sum;
+        } else if freq_hz > 60_000.0 {
+            high_bat += p_sum;
+        }
+    }
+
+    if total <= 1e-20 {
+        return AcousticBandEnergyBudget {
+            anthro_lt_2khz_share: 0.0,
+            avian_2_to_12khz_share: 0.0,
+            low_bat_16_to_60khz_share: 0.0,
+            high_bat_gt_60khz_share: 0.0,
+        };
+    }
+    AcousticBandEnergyBudget {
+        anthro_lt_2khz_share: (anthro / total).clamp(0.0, 1.0),
+        avian_2_to_12khz_share: (avian / total).clamp(0.0, 1.0),
+        low_bat_16_to_60khz_share: (low_bat / total).clamp(0.0, 1.0),
+        high_bat_gt_60khz_share: (high_bat / total).clamp(0.0, 1.0),
+    }
+}
+
+pub fn build_recording_inspection_report(
+    source_name: &str,
+    sample_rate_hz: u32,
+    duration_s: f64,
+    guano: Option<&GuanoMetadata>,
+    spec: &Spectrogram,
+    calls: &[DetectedCallEvent],
+    harmonics: &[HarmonicStackProfile],
+    clusters: &RepertoireClusterReport,
+    indices: &SoundscapeIndices,
+) -> RecordingInspectionReport {
+    let bouts = analyze_call_bouts(calls, 350.0);
+    let band_energy_budget = compute_acoustic_band_budget(spec);
+    let bat_calls = calls
+        .iter()
+        .filter(|c| c.domain == TaxonDomain::BatChiroptera)
+        .count();
+    let bird_calls = calls
+        .iter()
+        .filter(|c| c.domain == TaxonDomain::BirdAves)
+        .count();
+    let feeding_buzz_calls = calls
+        .iter()
+        .filter(|c| c.phase == BehavioralPhase::TerminalFeedingBuzz)
+        .count();
+    let ipis: Vec<f64> = calls.iter().filter_map(|c| c.ipi_ms).collect();
+    let (mean_ipi_ms, ipi_cv) = mean_and_cv(&ipis);
+    let mean_pulse_rate_hz = if duration_s > 1e-6 {
+        calls.len() as f64 / duration_s
+    } else {
+        0.0
+    };
+
+    RecordingInspectionReport {
+        schema_version: "sonowing_inspection_v1".to_string(),
+        source_name: source_name.to_string(),
+        sample_rate_hz,
+        nyquist_khz: sample_rate_hz as f64 * 0.0005,
+        duration_s,
+        total_calls: calls.len(),
+        bat_calls,
+        bird_calls,
+        feeding_buzz_calls,
+        mean_ipi_ms,
+        ipi_cv,
+        mean_pulse_rate_hz,
+        bouts,
+        band_energy_budget,
+        guano: guano.cloned(),
+        soundscape_indices: indices.clone(),
+        cluster_report: clusters.clone(),
+        harmonic_profiles: harmonics.to_vec(),
+        detected_calls: calls.to_vec(),
+    }
+}
+
+pub fn export_recording_inspection_json(
+    path: &Path,
+    report: &RecordingInspectionReport,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating inspection JSON directory: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| format!("Inspection JSON serialize error: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("Write inspection JSON failed: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,5 +1053,58 @@ mod tests {
             high_snr.total_calls_evaluated,
             low_snr.total_calls_evaluated
         );
+    }
+
+    #[test]
+    fn bout_rhythm_and_inspection_json_capture_feeding_buzz_and_band_shares() {
+        let rec = synthesize_preset(BuiltinPreset::B1MyluFeedingBuzz);
+        let spec = compute_stft(
+            &rec.samples,
+            rec.sample_rate_hz,
+            StftConfig {
+                fft_size: 512,
+                hop_size: 64,
+                ..Default::default()
+            },
+        );
+        let calls = extract_calls(&rec.samples, &spec, DetectorConfig::default());
+        let harmonics = analyze_harmonic_stacks(&calls, &spec);
+        let clusters =
+            analyze_repertoire_clusters(&calls, &spec, ManifoldClusterConfig::default());
+        let indices = compute_soundscape_indices(&rec.samples, &spec);
+
+        let report = build_recording_inspection_report(
+            &rec.source_name,
+            rec.sample_rate_hz,
+            rec.duration_s(),
+            rec.guano.as_ref(),
+            &spec,
+            &calls,
+            &harmonics,
+            &clusters,
+            &indices,
+        );
+        assert_eq!(report.schema_version, "sonowing_inspection_v1");
+        assert!(report.total_calls > 0);
+        assert_eq!(report.bat_calls + report.bird_calls, report.total_calls);
+        assert!(!report.bouts.is_empty());
+        assert!(
+            report.band_energy_budget.low_bat_16_to_60khz_share
+                + report.band_energy_budget.high_bat_gt_60khz_share
+                > 0.5
+        );
+
+        let out_path = std::env::temp_dir().join(format!(
+            "sonowing_inspection_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out_path);
+        export_recording_inspection_json(&out_path, &report).expect("export inspection json");
+        let parsed: RecordingInspectionReport =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).expect("read json"))
+                .expect("parse inspection json");
+        assert_eq!(parsed.total_calls, report.total_calls);
+        assert_eq!(parsed.bouts.len(), report.bouts.len());
+        let _ = std::fs::remove_file(&out_path);
     }
 }

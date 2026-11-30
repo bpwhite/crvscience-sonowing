@@ -27,8 +27,10 @@ use crate::dsp::{
     extract_zero_crossing_dots, Spectrogram, StftConfig, WindowFunction,
 };
 use crate::exporters::{
-    export_classifier_diagnostic_files, write_calls_csv, write_raven_selection_table,
-    BatchClassifierDiagnosticReport, SignedWorksetEnvelope, WorksetPayload,
+    analyze_call_bouts, build_recording_inspection_report, compute_acoustic_band_budget,
+    export_classifier_diagnostic_files, export_recording_inspection_json, write_calls_csv,
+    write_raven_selection_table, BatchClassifierDiagnosticReport, SignedWorksetEnvelope,
+    WorksetPayload,
 };
 use crate::harmonic_tracker::{analyze_harmonic_stacks, HarmonicStackProfile};
 use crate::live_mic::LiveMicEngine;
@@ -67,6 +69,7 @@ pub enum SonoPaletteAction {
     ToggleMedianDenoise,
     SetDetectionMode(DetectionMode),
     ExportClassifierDiagnostic,
+    ExportInspectionJson,
     ExportRavenTable,
     ExportCallsCsv,
     ExportWorkset,
@@ -1462,6 +1465,7 @@ impl SonoWingApp {
             cmds.push((m.label(), "Acoustic Filters", SonoPaletteAction::SetDetectionMode(m)));
         }
         cmds.push(("Export: Batch Classifier SNR & Confusion Matrix (JSON + CSV)", "Exports", SonoPaletteAction::ExportClassifierDiagnostic));
+        cmds.push(("Export: Full Inspection Report JSON (Bouts, IPI CV, Soundscape, GUANO)", "Exports", SonoPaletteAction::ExportInspectionJson));
         cmds.push(("Export: Raven Pro 1.6 Selection Table (.selections.txt)", "Exports", SonoPaletteAction::ExportRavenTable));
         cmds.push(("Export: NABat / Avian Summary CSV", "Exports", SonoPaletteAction::ExportCallsCsv));
         cmds.push(("Export: SHA-256 Verified .sonoworkset.json", "Exports", SonoPaletteAction::ExportWorkset));
@@ -1556,6 +1560,9 @@ impl SonoWingApp {
             SonoPaletteAction::ExportClassifierDiagnostic => {
                 self.export_classifier_diagnostic();
             }
+            SonoPaletteAction::ExportInspectionJson => {
+                self.export_inspection_json();
+            }
             SonoPaletteAction::ExportRavenTable => self.export_raven_and_csv(true, false),
             SonoPaletteAction::ExportCallsCsv => self.export_raven_and_csv(false, true),
             SonoPaletteAction::ExportWorkset => self.export_workset_envelope(),
@@ -1578,6 +1585,41 @@ impl SonoWingApp {
             }
             Err(e) => {
                 self.status_banner = format!("Classifier diagnostic export error: {e}");
+            }
+        }
+    }
+
+    pub fn export_inspection_json(&mut self) {
+        let dir = self.resolved_export_dir();
+        let stem = self
+            .raw_recording
+            .source_name
+            .trim_end_matches(".wav")
+            .trim_end_matches(".zc")
+            .replace([' ', '/', '\\', ':'], "_");
+        let out_path = dir.join(format!("{stem}_inspection.json"));
+        let report = build_recording_inspection_report(
+            &self.raw_recording.source_name,
+            self.raw_recording.sample_rate_hz,
+            self.raw_recording.duration_s(),
+            self.raw_recording.guano.as_ref(),
+            &self.spectrogram,
+            &self.detected_calls,
+            &self.harmonic_profiles,
+            &self.cluster_report,
+            &self.soundscape_indices,
+        );
+        match export_recording_inspection_json(&out_path, &report) {
+            Ok(()) => {
+                self.status_banner = format!(
+                    "Exported inspection JSON ({} calls, {} bouts) -> {}",
+                    report.total_calls,
+                    report.bouts.len(),
+                    out_path.display()
+                );
+            }
+            Err(e) => {
+                self.status_banner = format!("Inspection JSON export error: {e}");
             }
         }
     }
@@ -3590,8 +3632,11 @@ impl SonoWingApp {
         }
     }
 
-    fn render_soundscape_tab(&self, ui: &mut egui::Ui) {
+    fn render_soundscape_tab(&mut self, ui: &mut egui::Ui) {
         let idx = &self.soundscape_indices;
+        let bouts = analyze_call_bouts(&self.detected_calls, 350.0);
+        let budget = compute_acoustic_band_budget(&self.spectrogram);
+        let mut export_json_clicked = false;
         ui.columns(2, |cols| {
             egui::Grid::new("eco_indices_grid")
                 .striped(true)
@@ -3634,7 +3679,36 @@ impl SonoWingApp {
                     ui.monospace(format!("{:.1}%", idx.ultrasonic_energy_fraction * 100.0));
                     ui.small("Chiropteran high-frequency power proportion");
                     ui.end_row();
+
+                    ui.label("Bout Rhythm & Buzzes");
+                    let buzz_bouts = bouts.iter().filter(|b| b.has_feeding_buzz).count();
+                    let mean_cv = bouts
+                        .iter()
+                        .filter_map(|b| b.ipi_cv)
+                        .collect::<Vec<_>>();
+                    let cv_txt = if mean_cv.is_empty() {
+                        "—".to_string()
+                    } else {
+                        format!("{:.2}", mean_cv.iter().sum::<f64>() / mean_cv.len() as f64)
+                    };
+                    ui.monospace(format!("{} bouts ({} buzz, CV {})", bouts.len(), buzz_bouts, cv_txt));
+                    ui.small("Call-sequence bouts (<=350ms gap), buzzes & IPI CV");
+                    ui.end_row();
                 });
+
+            cols[0].add_space(4.0);
+            cols[0].horizontal_wrapped(|ui| {
+                ui.small(format!(
+                    "Band Budget: Anthro <2k {:.1}% | Avian 2-12k {:.1}% | LowBat 16-60k {:.1}% | HighBat >60k {:.1}%",
+                    budget.anthro_lt_2khz_share * 100.0,
+                    budget.avian_2_to_12khz_share * 100.0,
+                    budget.low_bat_16_to_60khz_share * 100.0,
+                    budget.high_bat_gt_60khz_share * 100.0,
+                ));
+                if ui.small_button("Export Inspection JSON").clicked() {
+                    export_json_clicked = true;
+                }
+            });
 
             cols[1].strong("Spectral Band Occupancy (> -52 dBFS):");
             egui::ScrollArea::vertical().show(&mut cols[1], |ui| {
@@ -3649,6 +3723,9 @@ impl SonoWingApp {
                 }
             });
         });
+        if export_json_clicked {
+            self.export_inspection_json();
+        }
     }
 
     fn render_guano_editor_tab(&mut self, ui: &mut egui::Ui) {
@@ -5600,6 +5677,14 @@ mod tests {
         assert!(app.last_classifier_diag.is_some());
         assert!(export_dir.join("sonowing_classifier_diagnostic.json").exists());
         assert!(export_dir.join("sonowing_classifier_diagnostic.csv").exists());
+
+        app.execute_palette_action(SonoPaletteAction::ExportInspectionJson);
+        let insp_files: Vec<_> = std::fs::read_dir(&export_dir)
+            .expect("read export_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with("_inspection.json"))
+            .collect();
+        assert_eq!(insp_files.len(), 1);
 
         let _ = std::fs::remove_dir_all(&export_dir);
         let _ = std::fs::remove_file(&tmp_db);

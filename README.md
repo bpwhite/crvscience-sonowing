@@ -51,10 +51,11 @@ cargo test --all-targets
 # Launch native desktop GUI workstation
 cargo run --release
 
-# Inspect a WAV or ZC recording headlessly with Raven Pro selection table & CSV summary
+# Inspect a WAV or ZC recording headlessly with Raven Pro selection table, CSV summary & full JSON report
 cargo run --release -- inspect samples/MYLU_Willamette_Demo_250kHz.wav \
   --raven-out mylu.Table.1.selections.txt \
-  --csv-out mylu_summary.csv
+  --csv-out mylu_summary.csv \
+  --json-out mylu_inspection.json
 
 # Parallel batch scan across a directory of field recordings
 cargo run --release -- batch recordings_dir/ --out-dir sonowing_batch_out --snr-db 12.0
@@ -79,7 +80,7 @@ cargo run --release -- classifier-diag --snr-list 8.0,12.0,16.0,20.0 --out-dir e
 | `--skip-hub` | `false` | Bypass Startup Calibration Hub directly into workstation |
 | `--db <PATH>` | `sonowing_sessions.sqlite3` | SQLite WAL session repository path |
 | `--headless-screenshot <PATH>` | — | Render `1600x1000` offscreen RGBA PNG (`--screenshot-view 1\|2\|3`) |
-| `inspect <FILE>` | `--snr-db 12.0` | Headless STFT, morphometrics, harmonics, MFCC/UMAP, Raven/CSV/SQLite |
+| `inspect <FILE>` | `--snr-db 12.0` | Headless STFT, morphometrics, bout rhythm/IPI CV, harmonics, MFCC/UMAP, Raven/CSV/JSON/SQLite |
 | `batch <DIR>` | `--out-dir sonowing_batch_out` | Rayon parallel batch directory scan |
 | `record-mic` | `--seconds 3.0 --ultrasonic` | Capture live hardware UAC2 or `--simulated` audio to GUANO WAV |
 | `transcode <FILE>` | `--mode te10` | Export audible `48 kHz` WAV (`te10`, `te20`, `heterodyne`, `fdiv`) |
@@ -88,7 +89,7 @@ cargo run --release -- classifier-diag --snr-list 8.0,12.0,16.0,20.0 --out-dir e
 
 ## Validation Suite & Empirical Metrics
 
-Run `$env:CARGO_BUILD_JOBS='4'; cargo test --all-targets` (`33` unit tests in `src/lib.rs`, `2` in `src/main.rs`, `10` integration tests in `tests/bioacoustic_suite.rs`):
+Run `$env:CARGO_BUILD_JOBS='4'; cargo test --all-targets` (`34` unit tests in `src/lib.rs`, `2` in `src/main.rs`, `10` integration tests in `tests/bioacoustic_suite.rs`):
 
 | Test | Verified Metric / Outcome |
 |---|---|
@@ -97,6 +98,7 @@ Run `$env:CARGO_BUILD_JOBS='4'; cargo test --all-targets` (`33` unit tests in `s
 | `dsp::tests::zero_phase_butterworth_prewarps_minus_3db_and_avoids_edge_transient` | Zero-phase LP hits `-3.01 ± 0.20 dB` at `fc = 10 kHz` with flat DC step response |
 | `soundscape_indices::tests::adi_aei_half_open_bins_do_not_double_count_shared_boundary_bins` | Boundary bin `1.2 kHz` belongs solely to band 1 (`ADI == 0.0`, `AEI == 0.9`) |
 | `gui::tests::hotkeys_caliper_log_axis_and_256_lut_palettes` | `Left`/`Right` auto-center, `Z` zoom reset, `1-3` audition modes, Shift-caliper slope, Log-kHz, 256-LUT |
+| `exporters::tests::bout_rhythm_and_inspection_json_capture_feeding_buzz_and_band_shares` | Call-sequence bout segmentation (`<=350 ms`), IPI CV, band-energy budget & structured JSON inspection export |
 | `tests/bioacoustic_suite.rs` | Parseval FFT (`1.0`), `MYLU`/`RHFE`/`COTO`/`A1`/`A4` detection, MFCC/UMAP, Raven TSV, SQLite WAL roundtrip |
 
 ## Citation & CRV Science Apps Hub
