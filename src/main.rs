@@ -101,12 +101,15 @@ enum Commands {
     Batch {
         /// Input directory containing .wav or .zc field recordings.
         dir: PathBuf,
-        /// Output directory for per-file Raven selection tables and combined batch summary CSV.
+        /// Output directory for per-file Raven selection tables, CSVs, and combined batch summary manifest.
         #[arg(long, default_value = "sonowing_batch_out")]
         out_dir: PathBuf,
         /// Trigger SNR threshold in dB.
         #[arg(long, default_value_t = 12.0)]
         snr_db: f32,
+        /// Also write full per-file `_inspection.json` reports alongside Raven/CSV outputs.
+        #[arg(long)]
+        json_reports: bool,
     },
 
     /// Capture live microphone audio (hardware USB/UAC2 via `cpal` or simulated stream) directly to a GUANO WAV file.
@@ -258,8 +261,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dir,
             out_dir,
             snr_db,
+            json_reports,
         }) => {
-            run_batch(&dir, &out_dir, snr_db)?;
+            run_batch(&dir, &out_dir, snr_db, json_reports)?;
             Ok(())
         }
         Some(Commands::RecordMic {
@@ -553,7 +557,7 @@ fn run_inspect(
     Ok(())
 }
 
-fn run_batch(dir: &Path, out_dir: &Path, snr_db: f32) -> Result<(), String> {
+fn run_batch(dir: &Path, out_dir: &Path, snr_db: f32, json_reports: bool) -> Result<(), String> {
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Cannot create output folder '{}': {e}", out_dir.display()))?;
 
@@ -572,7 +576,28 @@ fn run_batch(dir: &Path, out_dir: &Path, snr_db: f32) -> Result<(), String> {
         return Err(format!("No .wav or .zc files found inside '{}'", dir.display()));
     }
 
-    let results: Vec<Result<(String, u32, usize, usize, usize, f64, f64), String>> = entries
+    #[derive(serde::Serialize)]
+    struct BatchFileSummaryRow {
+        file_name: String,
+        sample_rate_hz: u32,
+        duration_s: f64,
+        bat_pulses: usize,
+        bird_calls: usize,
+        total_events: usize,
+        bouts: usize,
+        feeding_buzzes: usize,
+        species_richness: usize,
+        shannon_h: f64,
+        optimal_k_clusters: usize,
+        aci: f64,
+        ndsi: f64,
+        bio_index: f64,
+        adi: f64,
+        aei: f64,
+        entropy_h: f64,
+    }
+
+    let results: Vec<Result<BatchFileSummaryRow, String>> = entries
         .par_iter()
         .map(|path| {
             let rec = load_any_bioacoustic_path(path)?;
@@ -592,6 +617,17 @@ fn run_batch(dir: &Path, out_dir: &Path, snr_db: f32) -> Result<(), String> {
             let clusters =
                 analyze_repertoire_clusters(&calls, &spec, ManifoldClusterConfig::default());
             let idx = compute_soundscape_indices(&rec.samples, &spec);
+            let report = build_recording_inspection_report(
+                &rec.source_name,
+                rec.sample_rate_hz,
+                rec.duration_s(),
+                rec.guano.as_ref(),
+                &spec,
+                &calls,
+                &harmonics,
+                &clusters,
+                &idx,
+            );
 
             let stem = rec
                 .source_name
@@ -612,53 +648,70 @@ fn run_batch(dir: &Path, out_dir: &Path, snr_db: f32) -> Result<(), String> {
                 &idx,
             )
             .map_err(|e| e.to_string())?;
+            if json_reports {
+                let json_p = out_dir.join(format!("{stem}_inspection.json"));
+                export_recording_inspection_json(&json_p, &report)?;
+            }
 
-            let bat_n = calls
-                .iter()
-                .filter(|c| c.domain == TaxonDomain::BatChiroptera)
-                .count();
-            let bird_n = calls
-                .iter()
-                .filter(|c| c.domain == TaxonDomain::BirdAves)
-                .count();
-            Ok((
-                rec.source_name,
-                rec.sample_rate_hz,
-                bat_n,
-                bird_n,
-                clusters.optimal_k,
-                idx.aci,
-                idx.ndsi,
-            ))
+            Ok(BatchFileSummaryRow {
+                file_name: rec.source_name.clone(),
+                sample_rate_hz: rec.sample_rate_hz,
+                duration_s: rec.duration_s(),
+                bat_pulses: report.bat_calls,
+                bird_calls: report.bird_calls,
+                total_events: report.total_calls,
+                bouts: report.bouts.len(),
+                feeding_buzzes: report.feeding_buzz_calls,
+                species_richness: report.guild_biodiversity.total_species_richness,
+                shannon_h: report.guild_biodiversity.shannon_diversity_h,
+                optimal_k_clusters: clusters.optimal_k,
+                aci: idx.aci,
+                ndsi: idx.ndsi,
+                bio_index: idx.bio_index,
+                adi: idx.adi,
+                aei: idx.aei,
+                entropy_h: idx.total_entropy_h,
+            })
         })
         .collect();
 
     let mut manifest = String::from(
-        "file_name,sample_rate_hz,bat_pulses,bird_calls,total_events,optimal_k_clusters,aci,ndsi\r\n",
+        "file_name,sample_rate_hz,duration_s,bat_pulses,bird_calls,total_events,bouts,feeding_buzzes,species_richness,shannon_h,optimal_k_clusters,aci,ndsi,bio_index,adi,aei,entropy_h\r\n",
     );
     let mut total_files = 0usize;
     let mut total_bats = 0usize;
     let mut total_birds = 0usize;
+    let mut json_rows = Vec::with_capacity(results.len());
 
     for item in results {
-        let (name, sr, bn, an, opt_k, aci, ndsi) = item?;
+        let row = item?;
         total_files += 1;
-        total_bats += bn;
-        total_birds += an;
+        total_bats += row.bat_pulses;
+        total_birds += row.bird_calls;
         manifest.push_str(&format!(
-            "{},{},{},{},{},{},{:.2},{:+.4}\r\n",
-            csv_escape(&name),
-            sr,
-            bn,
-            an,
-            bn + an,
-            opt_k,
-            aci,
-            ndsi
+            "{},{},{:.3},{},{},{},{},{},{},{:.4},{},{:.2},{:+.4},{:.2},{:.3},{:.3},{:.4}\r\n",
+            csv_escape(&row.file_name),
+            row.sample_rate_hz,
+            row.duration_s,
+            row.bat_pulses,
+            row.bird_calls,
+            row.total_events,
+            row.bouts,
+            row.feeding_buzzes,
+            row.species_richness,
+            row.shannon_h,
+            row.optimal_k_clusters,
+            row.aci,
+            row.ndsi,
+            row.bio_index,
+            row.adi,
+            row.aei,
+            row.entropy_h
         ));
+        json_rows.push(row);
     }
     manifest.push_str(&format!(
-        "SUMMARY_BATCH,0,{},{},{},0,0.00,+0.0000\r\n",
+        "SUMMARY_BATCH,0,0.000,{},{},{},0,0,0,0.0000,0,0.00,+0.0000,0.00,0.000,0.000,0.0000\r\n",
         total_bats,
         total_birds,
         total_bats + total_birds
@@ -666,9 +719,24 @@ fn run_batch(dir: &Path, out_dir: &Path, snr_db: f32) -> Result<(), String> {
 
     let manifest_path = out_dir.join("batch_manifest_summary.csv");
     fs::write(&manifest_path, manifest).map_err(|e| e.to_string())?;
+    let manifest_json_path = out_dir.join("batch_manifest_summary.json");
+    let manifest_json = serde_json::json!({
+        "schema_version": "sonowing_batch_manifest_v1",
+        "total_files": total_files,
+        "total_bat_pulses": total_bats,
+        "total_bird_calls": total_birds,
+        "total_events": total_bats + total_birds,
+        "files": json_rows,
+    });
+    fs::write(
+        &manifest_json_path,
+        serde_json::to_string_pretty(&manifest_json).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     println!(
-        "[SonoWing Batch v1.1.0] Processed {total_files} files ({total_bats} bat pulses, {total_birds} bird calls) -> {}",
-        manifest_path.display()
+        "[SonoWing Batch v1.1.0] Processed {total_files} files ({total_bats} bat pulses, {total_birds} bird calls) -> {} & {}",
+        manifest_path.display(),
+        manifest_json_path.display()
     );
     Ok(())
 }
@@ -710,6 +778,34 @@ mod tests {
                 assert_eq!(out_dir, std::path::PathBuf::from("diag_out"));
             }
             other => panic!("Expected ClassifierDiag, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cli_parses_batch_json_reports_flag() {
+        use clap::Parser;
+        let parsed = super::Cli::try_parse_from([
+            "sonowing",
+            "batch",
+            "samples",
+            "--out-dir",
+            "batch_out",
+            "--json-reports",
+        ])
+        .expect("clap parses batch --json-reports");
+        match parsed.command {
+            Some(super::Commands::Batch {
+                dir,
+                out_dir,
+                snr_db,
+                json_reports,
+            }) => {
+                assert_eq!(dir, std::path::PathBuf::from("samples"));
+                assert_eq!(out_dir, std::path::PathBuf::from("batch_out"));
+                assert!((snr_db - 12.0).abs() < 1e-6);
+                assert!(json_reports);
+            }
+            other => panic!("Expected Batch, got {:?}", other),
         }
     }
 }

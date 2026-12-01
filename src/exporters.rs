@@ -691,6 +691,19 @@ pub struct AcousticBandEnergyBudget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuildBiodiversitySummary {
+    pub bat_species_richness: usize,
+    pub bird_species_richness: usize,
+    pub total_species_richness: usize,
+    pub shannon_diversity_h: f64,
+    pub pielou_evenness_j: f64,
+    pub overtone_dominant_share: f64,
+    pub mean_hnr_db: f64,
+    pub calls_per_minute: f64,
+    pub mean_intercluster_umap_dist: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingInspectionReport {
     pub schema_version: String,
     pub source_name: String,
@@ -706,6 +719,7 @@ pub struct RecordingInspectionReport {
     pub mean_pulse_rate_hz: f64,
     pub bouts: Vec<CallSequenceBout>,
     pub band_energy_budget: AcousticBandEnergyBudget,
+    pub guild_biodiversity: GuildBiodiversitySummary,
     pub guano: Option<GuanoMetadata>,
     pub soundscape_indices: SoundscapeIndices,
     pub cluster_report: RepertoireClusterReport,
@@ -873,6 +887,115 @@ pub fn compute_acoustic_band_budget(spec: &Spectrogram) -> AcousticBandEnergyBud
     }
 }
 
+/// Computes taxonomic guild richness (`S`), Shannon diversity (`H'`), Pielou evenness (`J'`),
+/// overtone-dominant (`>= 2f0`) call share, mean HNR, call rate, and UMAP cluster niche separation.
+pub fn compute_guild_biodiversity(
+    calls: &[DetectedCallEvent],
+    harmonics: &[HarmonicStackProfile],
+    clusters: &RepertoireClusterReport,
+    duration_s: f64,
+) -> GuildBiodiversitySummary {
+    use std::collections::BTreeSet;
+
+    let mut bat_species = BTreeSet::new();
+    let mut bird_species = BTreeSet::new();
+    let mut all_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut id_total = 0usize;
+
+    for ev in calls {
+        let code = ev.primary_code();
+        if code.eq_ignore_ascii_case("UNID") || code.trim().is_empty() {
+            continue;
+        }
+        match ev.domain {
+            TaxonDomain::BatChiroptera => {
+                bat_species.insert(code.to_string());
+            }
+            TaxonDomain::BirdAves => {
+                bird_species.insert(code.to_string());
+            }
+        }
+        *all_counts.entry(code.to_string()).or_insert(0) += 1;
+        id_total += 1;
+    }
+
+    let total_species_richness = all_counts.len();
+    let shannon_diversity_h = if id_total > 0 && total_species_richness > 0 {
+        all_counts
+            .values()
+            .map(|&cnt| {
+                let p = cnt as f64 / id_total as f64;
+                if p > 0.0 {
+                    -p * p.ln()
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f64>()
+    } else {
+        0.0
+    };
+    let pielou_evenness_j = if total_species_richness >= 2 {
+        (shannon_diversity_h / (total_species_richness as f64).ln()).clamp(0.0, 1.0)
+    } else if total_species_richness == 1 {
+        1.0
+    } else {
+        0.0
+    };
+
+    let overtone_dominant_share = if harmonics.is_empty() {
+        0.0
+    } else {
+        let over_cnt = harmonics
+            .iter()
+            .filter(|h| h.dominant_harmonic_order >= 2)
+            .count();
+        (over_cnt as f64 / harmonics.len() as f64).clamp(0.0, 1.0)
+    };
+    let mean_hnr_db = if harmonics.is_empty() {
+        0.0
+    } else {
+        harmonics
+            .iter()
+            .map(|h| sanitize_finite(h.hnr_db as f64))
+            .sum::<f64>()
+            / harmonics.len() as f64
+    };
+    let calls_per_minute = if duration_s > 1e-6 {
+        (calls.len() as f64 * 60.0) / duration_s
+    } else {
+        0.0
+    };
+
+    let mut pair_sum = 0.0_f64;
+    let mut pair_cnt = 0usize;
+    for i in 0..clusters.clusters.len() {
+        for j in (i + 1)..clusters.clusters.len() {
+            let (x1, y1) = clusters.clusters[i].centroid_umap;
+            let (x2, y2) = clusters.clusters[j].centroid_umap;
+            pair_sum += (x1 - x2).hypot(y1 - y2);
+            pair_cnt += 1;
+        }
+    }
+    let mean_intercluster_umap_dist = if pair_cnt > 0 {
+        pair_sum / pair_cnt as f64
+    } else {
+        0.0
+    };
+
+    GuildBiodiversitySummary {
+        bat_species_richness: bat_species.len(),
+        bird_species_richness: bird_species.len(),
+        total_species_richness,
+        shannon_diversity_h,
+        pielou_evenness_j,
+        overtone_dominant_share,
+        mean_hnr_db,
+        calls_per_minute,
+        mean_intercluster_umap_dist,
+    }
+}
+
 pub fn build_recording_inspection_report(
     source_name: &str,
     sample_rate_hz: u32,
@@ -886,6 +1009,7 @@ pub fn build_recording_inspection_report(
 ) -> RecordingInspectionReport {
     let bouts = analyze_call_bouts(calls, 350.0);
     let band_energy_budget = compute_acoustic_band_budget(spec);
+    let guild_biodiversity = compute_guild_biodiversity(calls, harmonics, clusters, duration_s);
     let bat_calls = calls
         .iter()
         .filter(|c| c.domain == TaxonDomain::BatChiroptera)
@@ -921,6 +1045,7 @@ pub fn build_recording_inspection_report(
         mean_pulse_rate_hz,
         bouts,
         band_energy_budget,
+        guild_biodiversity,
         guano: guano.cloned(),
         soundscape_indices: indices.clone(),
         cluster_report: clusters.clone(),
@@ -1105,6 +1230,31 @@ mod tests {
                 .expect("parse inspection json");
         assert_eq!(parsed.total_calls, report.total_calls);
         assert_eq!(parsed.bouts.len(), report.bouts.len());
+        assert!(parsed.guild_biodiversity.total_species_richness >= 1);
+        assert!(parsed.guild_biodiversity.calls_per_minute > 0.0);
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn guild_biodiversity_computes_shannon_pielou_and_overtone_share() {
+        let rec = synthesize_preset(BuiltinPreset::M1RiparianBatAndBirdDual);
+        let spec = compute_stft(
+            &rec.samples,
+            rec.sample_rate_hz,
+            StftConfig {
+                fft_size: 512,
+                hop_size: 64,
+                ..Default::default()
+            },
+        );
+        let calls = extract_calls(&rec.samples, &spec, DetectorConfig::default());
+        let harmonics = analyze_harmonic_stacks(&calls, &spec);
+        let clusters =
+            analyze_repertoire_clusters(&calls, &spec, ManifoldClusterConfig::default());
+        let guild = compute_guild_biodiversity(&calls, &harmonics, &clusters, rec.duration_s());
+        assert!(guild.total_species_richness >= 2);
+        assert!(guild.shannon_diversity_h > 0.0);
+        assert!(guild.pielou_evenness_j > 0.0 && guild.pielou_evenness_j <= 1.0);
+        assert!(guild.overtone_dominant_share >= 0.0 && guild.overtone_dominant_share <= 1.0);
     }
 }

@@ -37,8 +37,9 @@ pub mod wav_guano;
 
 pub use exporters::{
     analyze_call_bouts, build_recording_inspection_report, compute_acoustic_band_budget,
-    evaluate_batch_classifier_diagnostic, export_classifier_diagnostic_files,
-    export_recording_inspection_json, format_classifier_diagnostic_csv, AcousticBandEnergyBudget,
-    BatchClassifierDiagnosticReport, CallSequenceBout, ConfusionMatrixCell,
-    PresetSnrDiagnosticRow, RecordingInspectionReport,
+    compute_guild_biodiversity, evaluate_batch_classifier_diagnostic,
+    export_classifier_diagnostic_files, export_recording_inspection_json,
+    format_classifier_diagnostic_csv, AcousticBandEnergyBudget, BatchClassifierDiagnosticReport,
+    CallSequenceBout, ConfusionMatrixCell, GuildBiodiversitySummary, PresetSnrDiagnosticRow,
+    RecordingInspectionReport,
 };

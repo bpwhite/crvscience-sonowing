@@ -28,9 +28,9 @@ use crate::dsp::{
 };
 use crate::exporters::{
     analyze_call_bouts, build_recording_inspection_report, compute_acoustic_band_budget,
-    export_classifier_diagnostic_files, export_recording_inspection_json, write_calls_csv,
-    write_raven_selection_table, BatchClassifierDiagnosticReport, SignedWorksetEnvelope,
-    WorksetPayload,
+    compute_guild_biodiversity, export_classifier_diagnostic_files,
+    export_recording_inspection_json, write_calls_csv, write_raven_selection_table,
+    BatchClassifierDiagnosticReport, SignedWorksetEnvelope, WorksetPayload,
 };
 use crate::harmonic_tracker::{analyze_harmonic_stacks, HarmonicStackProfile};
 use crate::live_mic::LiveMicEngine;
@@ -70,6 +70,7 @@ pub enum SonoPaletteAction {
     SetDetectionMode(DetectionMode),
     ExportClassifierDiagnostic,
     ExportInspectionJson,
+    ExportSessionBundle,
     ExportRavenTable,
     ExportCallsCsv,
     ExportWorkset,
@@ -1466,6 +1467,7 @@ impl SonoWingApp {
         }
         cmds.push(("Export: Batch Classifier SNR & Confusion Matrix (JSON + CSV)", "Exports", SonoPaletteAction::ExportClassifierDiagnostic));
         cmds.push(("Export: Full Inspection Report JSON (Bouts, IPI CV, Soundscape, GUANO)", "Exports", SonoPaletteAction::ExportInspectionJson));
+        cmds.push(("Export: Full Session Bundle (Raven + CSV + Inspection JSON)", "Exports", SonoPaletteAction::ExportSessionBundle));
         cmds.push(("Export: Raven Pro 1.6 Selection Table (.selections.txt)", "Exports", SonoPaletteAction::ExportRavenTable));
         cmds.push(("Export: NABat / Avian Summary CSV", "Exports", SonoPaletteAction::ExportCallsCsv));
         cmds.push(("Export: SHA-256 Verified .sonoworkset.json", "Exports", SonoPaletteAction::ExportWorkset));
@@ -1561,6 +1563,10 @@ impl SonoWingApp {
                 self.export_classifier_diagnostic();
             }
             SonoPaletteAction::ExportInspectionJson => {
+                self.export_inspection_json();
+            }
+            SonoPaletteAction::ExportSessionBundle => {
+                self.export_raven_and_csv(true, true);
                 self.export_inspection_json();
             }
             SonoPaletteAction::ExportRavenTable => self.export_raven_and_csv(true, false),
@@ -3636,7 +3642,14 @@ impl SonoWingApp {
         let idx = &self.soundscape_indices;
         let bouts = analyze_call_bouts(&self.detected_calls, 350.0);
         let budget = compute_acoustic_band_budget(&self.spectrogram);
+        let guild = compute_guild_biodiversity(
+            &self.detected_calls,
+            &self.harmonic_profiles,
+            &self.cluster_report,
+            self.raw_recording.duration_s(),
+        );
         let mut export_json_clicked = false;
+        let mut export_bundle_clicked = false;
         ui.columns(2, |cols| {
             egui::Grid::new("eco_indices_grid")
                 .striped(true)
@@ -3694,6 +3707,29 @@ impl SonoWingApp {
                     ui.monospace(format!("{} bouts ({} buzz, CV {})", bouts.len(), buzz_bouts, cv_txt));
                     ui.small("Call-sequence bouts (<=350ms gap), buzzes & IPI CV");
                     ui.end_row();
+
+                    ui.label("Guild Diversity (S / H' / J')");
+                    ui.monospace(format!(
+                        "S={} ({}B/{}A) H'={:.2} J'={:.2}",
+                        guild.total_species_richness,
+                        guild.bat_species_richness,
+                        guild.bird_species_richness,
+                        guild.shannon_diversity_h,
+                        guild.pielou_evenness_j
+                    ));
+                    ui.small("Species richness, Shannon H', and Pielou evenness J'");
+                    ui.end_row();
+
+                    ui.label("Rate / Overtone>=2f0 / UMAP");
+                    ui.monospace(format!(
+                        "{:.0}/min | {:.0}% >=2f0 | HNR {:+.1}dB | d={:.2}",
+                        guild.calls_per_minute,
+                        guild.overtone_dominant_share * 100.0,
+                        guild.mean_hnr_db,
+                        guild.mean_intercluster_umap_dist
+                    ));
+                    ui.small("Pass call rate, overtone-dominant share, HNR, cluster sep");
+                    ui.end_row();
                 });
 
             cols[0].add_space(4.0);
@@ -3707,6 +3743,9 @@ impl SonoWingApp {
                 ));
                 if ui.small_button("Export Inspection JSON").clicked() {
                     export_json_clicked = true;
+                }
+                if ui.small_button("Export Full Bundle").clicked() {
+                    export_bundle_clicked = true;
                 }
             });
 
@@ -3723,7 +3762,10 @@ impl SonoWingApp {
                 }
             });
         });
-        if export_json_clicked {
+        if export_bundle_clicked {
+            self.export_raven_and_csv(true, true);
+            self.export_inspection_json();
+        } else if export_json_clicked {
             self.export_inspection_json();
         }
     }
