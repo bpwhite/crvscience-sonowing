@@ -704,6 +704,58 @@ pub struct GuildBiodiversitySummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtmosphericAcousticConditions {
+    pub temperature_c: f64,
+    pub relative_humidity_pct: f64,
+    pub pressure_kpa: f64,
+    pub bat_source_level_db_at_10cm: f64,
+    pub bird_source_level_db_at_1m: f64,
+    pub ambient_noise_floor_db: f64,
+    pub min_detection_snr_db: f64,
+}
+
+impl Default for AtmosphericAcousticConditions {
+    fn default() -> Self {
+        Self {
+            temperature_c: 20.0,
+            relative_humidity_pct: 60.0,
+            pressure_kpa: 101.325,
+            bat_source_level_db_at_10cm: 110.0,
+            bird_source_level_db_at_1m: 85.0,
+            ambient_noise_floor_db: 25.0,
+            min_detection_snr_db: 12.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallDetectionRangeProfile {
+    pub call_id: usize,
+    pub species_code: String,
+    pub domain: String,
+    pub peak_freq_khz: f64,
+    pub absorption_db_per_m: f64,
+    pub attenuation_at_10m_db: f64,
+    pub max_detection_range_m: f64,
+    pub active_space_area_m2: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtmosphericDetectionSummary {
+    pub conditions: AtmosphericAcousticConditions,
+    pub attenuation_4khz_db_per_m: f64,
+    pub attenuation_20khz_db_per_m: f64,
+    pub attenuation_40khz_db_per_m: f64,
+    pub attenuation_80khz_db_per_m: f64,
+    pub mean_detection_range_m: f64,
+    pub min_detection_range_m: f64,
+    pub max_detection_range_m: f64,
+    pub bat_mean_range_m: Option<f64>,
+    pub bird_mean_range_m: Option<f64>,
+    pub call_profiles: Vec<CallDetectionRangeProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingInspectionReport {
     pub schema_version: String,
     pub source_name: String,
@@ -720,6 +772,7 @@ pub struct RecordingInspectionReport {
     pub bouts: Vec<CallSequenceBout>,
     pub band_energy_budget: AcousticBandEnergyBudget,
     pub guild_biodiversity: GuildBiodiversitySummary,
+    pub atmospheric_detection: AtmosphericDetectionSummary,
     pub guano: Option<GuanoMetadata>,
     pub soundscape_indices: SoundscapeIndices,
     pub cluster_report: RepertoireClusterReport,
@@ -996,6 +1049,239 @@ pub fn compute_guild_biodiversity(
     }
 }
 
+/// Computes ISO 9613-1:1993 atmospheric sound attenuation coefficient `alpha` in `dB/m`
+/// from frequency `freq_hz`, temperature `temp_c` (°C), relative humidity `rel_humidity_pct` (%),
+/// and atmospheric pressure `pressure_kpa` (kPa).
+pub fn iso9613_absorption_db_per_m(
+    freq_hz: f64,
+    temp_c: f64,
+    rel_humidity_pct: f64,
+    pressure_kpa: f64,
+) -> f64 {
+    let f = freq_hz.max(1.0);
+    let t_k = (temp_c + 273.15).clamp(200.0, 340.0);
+    let t0 = 293.15_f64;
+    let t01 = 273.16_f64;
+    let p_r = 101.325_f64;
+    let p_ratio = (pressure_kpa / p_r).clamp(0.2, 2.0);
+    let rh = rel_humidity_pct.clamp(0.0, 100.0);
+
+    let c_sat = -6.8346 * (t01 / t_k).powf(1.261) + 4.6151;
+    let p_sat_ratio = 10.0_f64.powf(c_sat);
+    let h = rh * (p_sat_ratio / p_ratio);
+
+    let f_ro = p_ratio * (24.0 + 4.04e4 * h * ((0.02 + h) / (0.391 + h)));
+    let f_rn = p_ratio
+        * (t_k / t0).powf(-0.5)
+        * (9.0 + 280.0 * h * (-4.170 * ((t_k / t0).powf(-1.0 / 3.0) - 1.0)).exp());
+
+    let term_classical = 1.84e-11 * (1.0 / p_ratio) * (t_k / t0).sqrt();
+    let term_o2 =
+        0.01275 * (-2239.1 / t_k).exp() / (f_ro + (f * f) / f_ro);
+    let term_n2 =
+        0.1068 * (-3352.0 / t_k).exp() / (f_rn + (f * f) / f_rn);
+
+    let alpha = 8.686 * f * f * (term_classical + (t_k / t0).powf(-2.5) * (term_o2 + term_n2));
+    if alpha.is_finite() && alpha >= 0.0 {
+        alpha
+    } else {
+        0.0
+    }
+}
+
+/// Solves spherical spreading + ISO 9613-1 atmospheric absorption for maximum detection distance `r` (m):
+/// `20 * log10(r / r0) + alpha(f) * (r - r0) = max_transmission_loss_db`.
+pub fn effective_detection_range_m(
+    freq_hz: f64,
+    source_level_db: f64,
+    ref_dist_m: f64,
+    noise_floor_db: f64,
+    min_snr_db: f64,
+    cond: &AtmosphericAcousticConditions,
+) -> f64 {
+    let r0 = ref_dist_m.max(0.05);
+    let max_tl_db = source_level_db - noise_floor_db - min_snr_db;
+    if max_tl_db <= 0.0 {
+        return r0;
+    }
+    let alpha = iso9613_absorption_db_per_m(
+        freq_hz,
+        cond.temperature_c,
+        cond.relative_humidity_pct,
+        cond.pressure_kpa,
+    );
+    let mut lo = r0;
+    let mut hi = (r0 * 10.0_f64.powf((max_tl_db / 20.0).min(5.0))).min(5000.0);
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        let tl = 20.0 * (mid / r0).log10() + alpha * (mid - r0);
+        if tl < max_tl_db {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Computes ISO 9613-1 atmospheric absorption & effective active-space detection ranges across calls.
+pub fn compute_atmospheric_detection_summary(
+    calls: &[DetectedCallEvent],
+    cond: &AtmosphericAcousticConditions,
+) -> AtmosphericDetectionSummary {
+    let att_4 = iso9613_absorption_db_per_m(
+        4_000.0,
+        cond.temperature_c,
+        cond.relative_humidity_pct,
+        cond.pressure_kpa,
+    );
+    let att_20 = iso9613_absorption_db_per_m(
+        20_000.0,
+        cond.temperature_c,
+        cond.relative_humidity_pct,
+        cond.pressure_kpa,
+    );
+    let att_40 = iso9613_absorption_db_per_m(
+        40_000.0,
+        cond.temperature_c,
+        cond.relative_humidity_pct,
+        cond.pressure_kpa,
+    );
+    let att_80 = iso9613_absorption_db_per_m(
+        80_000.0,
+        cond.temperature_c,
+        cond.relative_humidity_pct,
+        cond.pressure_kpa,
+    );
+
+    let mut profiles = Vec::with_capacity(calls.len());
+    let mut sum_all = 0.0_f64;
+    let mut min_r = f64::INFINITY;
+    let mut max_r = 0.0_f64;
+    let mut bat_sum = 0.0_f64;
+    let mut bat_cnt = 0usize;
+    let mut bird_sum = 0.0_f64;
+    let mut bird_cnt = 0usize;
+
+    for ev in calls {
+        let freq_hz = (ev.f_peak_khz * 1000.0).max(100.0);
+        let alpha = iso9613_absorption_db_per_m(
+            freq_hz,
+            cond.temperature_c,
+            cond.relative_humidity_pct,
+            cond.pressure_kpa,
+        );
+        let (sl, r0, domain_str) = match ev.domain {
+            TaxonDomain::BatChiroptera => (cond.bat_source_level_db_at_10cm, 0.1, "Bat"),
+            TaxonDomain::BirdAves => (cond.bird_source_level_db_at_1m, 1.0, "Bird"),
+        };
+        let r_max = effective_detection_range_m(
+            freq_hz,
+            sl,
+            r0,
+            cond.ambient_noise_floor_db,
+            cond.min_detection_snr_db,
+            cond,
+        );
+        let att_10m = 20.0 * (10.0 / r0).log10() + alpha * (10.0 - r0).max(0.0);
+        let area_m2 = std::f64::consts::PI * r_max * r_max;
+
+        sum_all += r_max;
+        if r_max < min_r {
+            min_r = r_max;
+        }
+        if r_max > max_r {
+            max_r = r_max;
+        }
+        match ev.domain {
+            TaxonDomain::BatChiroptera => {
+                bat_sum += r_max;
+                bat_cnt += 1;
+            }
+            TaxonDomain::BirdAves => {
+                bird_sum += r_max;
+                bird_cnt += 1;
+            }
+        }
+
+        profiles.push(CallDetectionRangeProfile {
+            call_id: ev.id,
+            species_code: ev.primary_code().to_string(),
+            domain: domain_str.to_string(),
+            peak_freq_khz: ev.f_peak_khz,
+            absorption_db_per_m: alpha,
+            attenuation_at_10m_db: att_10m,
+            max_detection_range_m: r_max,
+            active_space_area_m2: area_m2,
+        });
+    }
+
+    let mean_detection_range_m = if !profiles.is_empty() {
+        sum_all / profiles.len() as f64
+    } else {
+        0.0
+    };
+    let min_detection_range_m = if min_r.is_finite() { min_r } else { 0.0 };
+
+    AtmosphericDetectionSummary {
+        conditions: cond.clone(),
+        attenuation_4khz_db_per_m: att_4,
+        attenuation_20khz_db_per_m: att_20,
+        attenuation_40khz_db_per_m: att_40,
+        attenuation_80khz_db_per_m: att_80,
+        mean_detection_range_m,
+        min_detection_range_m,
+        max_detection_range_m: max_r,
+        bat_mean_range_m: if bat_cnt > 0 {
+            Some(bat_sum / bat_cnt as f64)
+        } else {
+            None
+        },
+        bird_mean_range_m: if bird_cnt > 0 {
+            Some(bird_sum / bird_cnt as f64)
+        } else {
+            None
+        },
+        call_profiles: profiles,
+    }
+}
+
+pub fn format_atmospheric_detection_csv(summary: &AtmosphericDetectionSummary) -> String {
+    let mut out = String::from(
+        "call_id,species_code,domain,peak_freq_khz,temp_c,rh_pct,absorption_db_per_m,attenuation_10m_db,max_detection_range_m,active_space_area_m2\r\n",
+    );
+    for p in &summary.call_profiles {
+        out.push_str(&format!(
+            "{},{},{},{:.3},{:.1},{:.1},{:.5},{:.2},{:.2},{:.1}\r\n",
+            p.call_id,
+            csv_escape(&p.species_code),
+            csv_escape(&p.domain),
+            p.peak_freq_khz,
+            summary.conditions.temperature_c,
+            summary.conditions.relative_humidity_pct,
+            p.absorption_db_per_m,
+            p.attenuation_at_10m_db,
+            p.max_detection_range_m,
+            p.active_space_area_m2,
+        ));
+    }
+    out
+}
+
+pub fn export_atmospheric_detection_csv(
+    path: &Path,
+    summary: &AtmosphericDetectionSummary,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating atmospheric CSV directory: {e}"))?;
+        }
+    }
+    fs::write(path, format_atmospheric_detection_csv(summary))
+        .map_err(|e| format!("Write atmospheric CSV failed: {e}"))
+}
+
 pub fn build_recording_inspection_report(
     source_name: &str,
     sample_rate_hz: u32,
@@ -1007,9 +1293,37 @@ pub fn build_recording_inspection_report(
     clusters: &RepertoireClusterReport,
     indices: &SoundscapeIndices,
 ) -> RecordingInspectionReport {
+    build_recording_inspection_report_with_conditions(
+        source_name,
+        sample_rate_hz,
+        duration_s,
+        guano,
+        spec,
+        calls,
+        harmonics,
+        clusters,
+        indices,
+        &AtmosphericAcousticConditions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_recording_inspection_report_with_conditions(
+    source_name: &str,
+    sample_rate_hz: u32,
+    duration_s: f64,
+    guano: Option<&GuanoMetadata>,
+    spec: &Spectrogram,
+    calls: &[DetectedCallEvent],
+    harmonics: &[HarmonicStackProfile],
+    clusters: &RepertoireClusterReport,
+    indices: &SoundscapeIndices,
+    atmo: &AtmosphericAcousticConditions,
+) -> RecordingInspectionReport {
     let bouts = analyze_call_bouts(calls, 350.0);
     let band_energy_budget = compute_acoustic_band_budget(spec);
     let guild_biodiversity = compute_guild_biodiversity(calls, harmonics, clusters, duration_s);
+    let atmospheric_detection = compute_atmospheric_detection_summary(calls, atmo);
     let bat_calls = calls
         .iter()
         .filter(|c| c.domain == TaxonDomain::BatChiroptera)
@@ -1046,6 +1360,7 @@ pub fn build_recording_inspection_report(
         bouts,
         band_energy_budget,
         guild_biodiversity,
+        atmospheric_detection,
         guano: guano.cloned(),
         soundscape_indices: indices.clone(),
         cluster_report: clusters.clone(),
@@ -1256,5 +1571,42 @@ mod tests {
         assert!(guild.shannon_diversity_h > 0.0);
         assert!(guild.pielou_evenness_j > 0.0 && guild.pielou_evenness_j <= 1.0);
         assert!(guild.overtone_dominant_share >= 0.0 && guild.overtone_dominant_share <= 1.0);
+    }
+
+    #[test]
+    fn iso9613_absorption_and_active_space_range_are_physically_consistent() {
+        let cond = AtmosphericAcousticConditions::default();
+        let a4 = iso9613_absorption_db_per_m(4_000.0, cond.temperature_c, cond.relative_humidity_pct, cond.pressure_kpa);
+        let a20 = iso9613_absorption_db_per_m(20_000.0, cond.temperature_c, cond.relative_humidity_pct, cond.pressure_kpa);
+        let a40 = iso9613_absorption_db_per_m(40_000.0, cond.temperature_c, cond.relative_humidity_pct, cond.pressure_kpa);
+        let a80 = iso9613_absorption_db_per_m(80_000.0, cond.temperature_c, cond.relative_humidity_pct, cond.pressure_kpa);
+
+        assert!(a4 < a20 && a20 < a40 && a40 < a80);
+        // ISO 9613-1 @ 20 C, 60% RH, 101.325 kPa: ~1.30 dB/m at 40 kHz
+        assert!(a40 > 1.0 && a40 < 1.8, "unexpected 40 kHz alpha: {a40}");
+
+        let r40 = effective_detection_range_m(40_000.0, 110.0, 0.1, 25.0, 12.0, &cond);
+        let r80 = effective_detection_range_m(80_000.0, 110.0, 0.1, 25.0, 12.0, &cond);
+        assert!(r40 > r80 && r80 > 2.0);
+        let tl_check = 20.0 * (r40 / 0.1).log10() + a40 * (r40 - 0.1);
+        assert!((tl_check - (110.0 - 25.0 - 12.0)).abs() < 1e-3);
+
+        let rec = synthesize_preset(BuiltinPreset::M1RiparianBatAndBirdDual);
+        let spec = compute_stft(
+            &rec.samples,
+            rec.sample_rate_hz,
+            StftConfig {
+                fft_size: 512,
+                hop_size: 64,
+                ..Default::default()
+            },
+        );
+        let calls = extract_calls(&rec.samples, &spec, DetectorConfig::default());
+        let summary = compute_atmospheric_detection_summary(&calls, &cond);
+        assert_eq!(summary.call_profiles.len(), calls.len());
+        assert!(summary.mean_detection_range_m > 0.0);
+        let csv = format_atmospheric_detection_csv(&summary);
+        assert!(csv.contains("absorption_db_per_m,attenuation_10m_db,max_detection_range_m"));
+        assert!(csv.lines().count() >= 2);
     }
 }

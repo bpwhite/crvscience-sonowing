@@ -26,8 +26,10 @@ use rayon::prelude::*;
 use sonowing::call_extractor::{extract_calls, DetectionMode, DetectorConfig, TaxonDomain};
 use sonowing::dsp::{compute_stft, StftConfig};
 use sonowing::exporters::{
-    build_recording_inspection_report, csv_escape, export_classifier_diagnostic_files,
-    export_recording_inspection_json, write_calls_csv, write_raven_selection_table,
+    build_recording_inspection_report, build_recording_inspection_report_with_conditions,
+    compute_atmospheric_detection_summary, csv_escape, export_atmospheric_detection_csv,
+    export_classifier_diagnostic_files, export_recording_inspection_json, write_calls_csv,
+    write_raven_selection_table, AtmosphericAcousticConditions,
 };
 use sonowing::gui::{load_any_bioacoustic_path, render_headless_screenshot, SonoWingApp};
 use sonowing::harmonic_tracker::analyze_harmonic_stacks;
@@ -92,6 +94,15 @@ enum Commands {
         /// Optional output path for full structured bioacoustic inspection JSON (bouts, IPI CV, band budget, calls, harmonics, clusters, GUANO).
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional output path for ISO 9613-1 per-call atmospheric attenuation & active-space detection range CSV.
+        #[arg(long)]
+        atmo_csv_out: Option<PathBuf>,
+        /// Ambient air temperature in °C for ISO 9613-1 ultrasonic atmospheric absorption.
+        #[arg(long, default_value_t = 20.0)]
+        temp_c: f64,
+        /// Ambient relative humidity (%) for ISO 9613-1 ultrasonic atmospheric absorption.
+        #[arg(long, default_value_t = 60.0)]
+        rh_pct: f64,
         /// Persist inspected session to SQLite WAL database.
         #[arg(long)]
         save_slot: Option<String>,
@@ -244,14 +255,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             raven_out,
             csv_out,
             json_out,
+            atmo_csv_out,
+            temp_c,
+            rh_pct,
             save_slot,
         }) => {
+            let atmo_cond = AtmosphericAcousticConditions {
+                temperature_c: temp_c,
+                relative_humidity_pct: rh_pct,
+                min_detection_snr_db: snr_db as f64,
+                ..Default::default()
+            };
             run_inspect(
                 &file,
                 snr_db,
                 raven_out.as_deref(),
                 csv_out.as_deref(),
                 json_out.as_deref(),
+                atmo_csv_out.as_deref(),
+                &atmo_cond,
                 save_slot.as_deref(),
                 &cli.db,
             )?;
@@ -412,12 +434,15 @@ fn launch_gui(
     .map_err(|e| format!("GUI error: {e}").into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inspect(
     file: &Path,
     snr_db: f32,
     raven_out: Option<&Path>,
     csv_out: Option<&Path>,
     json_out: Option<&Path>,
+    atmo_csv_out: Option<&Path>,
+    atmo_cond: &AtmosphericAcousticConditions,
     save_slot: Option<&str>,
     db_path: &Path,
 ) -> Result<(), String> {
@@ -517,8 +542,27 @@ fn run_inspect(
         .map_err(|e| format!("Failed writing CSV: {e}"))?;
         println!("Wrote NABat/Avian summary CSV   -> {}", cp.display());
     }
+    let atmo_summary = compute_atmospheric_detection_summary(&calls, atmo_cond);
+    println!(
+        "ISO 9613-1  : {:.1}C/{:.0}%RH | a40k={:.2} dB/m a80k={:.2} dB/m | Mean Range={:.1} m (min {:.1} m, max {:.1} m)",
+        atmo_cond.temperature_c,
+        atmo_cond.relative_humidity_pct,
+        atmo_summary.attenuation_40khz_db_per_m,
+        atmo_summary.attenuation_80khz_db_per_m,
+        atmo_summary.mean_detection_range_m,
+        atmo_summary.min_detection_range_m,
+        atmo_summary.max_detection_range_m,
+    );
+    if let Some(ap) = atmo_csv_out {
+        export_atmospheric_detection_csv(ap, &atmo_summary)?;
+        println!(
+            "Wrote ISO 9613-1 range CSV ({} calls) -> {}",
+            atmo_summary.call_profiles.len(),
+            ap.display()
+        );
+    }
     if let Some(jp) = json_out {
-        let report = build_recording_inspection_report(
+        let report = build_recording_inspection_report_with_conditions(
             &rec.source_name,
             rec.sample_rate_hz,
             rec.duration_s(),
@@ -528,6 +572,7 @@ fn run_inspect(
             &harmonics,
             &clusters,
             &idx,
+            atmo_cond,
         );
         export_recording_inspection_json(jp, &report)?;
         println!(
