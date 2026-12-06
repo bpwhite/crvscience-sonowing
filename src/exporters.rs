@@ -756,6 +756,40 @@ pub struct AtmosphericDetectionSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallKinematicsProfile {
+    pub call_id: usize,
+    pub species_code: String,
+    pub domain: String,
+    pub topology: String,
+    pub duration_ms: f64,
+    pub ipi_ms: Option<f64>,
+    pub peak_freq_khz: f64,
+    pub overlap_distance_m: f64,
+    pub max_unambiguous_range_m: Option<f64>,
+    pub overlap_free_window_m: Option<f64>,
+    pub duty_cycle_pct: Option<f64>,
+    pub doppler_sensitivity_khz_per_mps: f64,
+    pub clutter_guild: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcholocationKinematicsSummary {
+    pub speed_of_sound_m_per_s: f64,
+    pub bat_calls_analyzed: usize,
+    pub mean_overlap_distance_m: f64,
+    pub mean_max_unambiguous_range_m: Option<f64>,
+    pub mean_overlap_free_window_m: Option<f64>,
+    pub mean_duty_cycle_pct: Option<f64>,
+    pub mean_doppler_sensitivity_khz_per_mps: f64,
+    pub open_space_count: usize,
+    pub edge_space_count: usize,
+    pub narrow_space_count: usize,
+    pub high_duty_cf_dsc_count: usize,
+    pub dominant_foraging_guild: String,
+    pub call_profiles: Vec<CallKinematicsProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingInspectionReport {
     pub schema_version: String,
     pub source_name: String,
@@ -773,6 +807,7 @@ pub struct RecordingInspectionReport {
     pub band_energy_budget: AcousticBandEnergyBudget,
     pub guild_biodiversity: GuildBiodiversitySummary,
     pub atmospheric_detection: AtmosphericDetectionSummary,
+    pub echolocation_kinematics: EcholocationKinematicsSummary,
     pub guano: Option<GuanoMetadata>,
     pub soundscape_indices: SoundscapeIndices,
     pub cluster_report: RepertoireClusterReport,
@@ -1282,6 +1317,233 @@ pub fn export_atmospheric_detection_csv(
         .map_err(|e| format!("Write atmospheric CSV failed: {e}"))
 }
 
+/// Computes humid-air speed of sound `c(T, RH, P)` in m/s (Cramer 1993 / humid ideal-gas correction).
+pub fn speed_of_sound_m_per_s(temp_c: f64, rh_pct: f64, pressure_kpa: f64) -> f64 {
+    let t_c = temp_c.clamp(-40.0, 60.0);
+    let t_k = t_c + 273.15;
+    let rh = rh_pct.clamp(0.0, 100.0) / 100.0;
+    let p_kpa = pressure_kpa.clamp(50.0, 120.0);
+    // Magnus-Tetens saturation vapor pressure (kPa)
+    let p_sat_kpa = 0.61094 * ((17.625 * t_c) / (t_c + 243.04)).exp();
+    let x_v = (rh * p_sat_kpa / p_kpa).clamp(0.0, 0.15);
+    let c_dry = 331.3 * (t_k / 273.15).sqrt();
+    c_dry * (1.0 + 0.16 * x_v)
+}
+
+/// Evaluates Schnitzler & Kalko (2001) / Holderied & von Helversen (2003) echolocation kinematics:
+/// pulse-echo overlap zone `R_overlap = c*d/2`, maximum unambiguous range `R_max = c*IPI/2`,
+/// Overlap-Free Window (OFW), acoustic duty cycle, two-way Doppler sensitivity `2*f_peak/c`,
+/// and foraging clutter-tolerance guild classification.
+pub fn compute_echolocation_kinematics(
+    calls: &[DetectedCallEvent],
+    cond: &AtmosphericAcousticConditions,
+) -> EcholocationKinematicsSummary {
+    use crate::call_extractor::CallShapeTopology;
+
+    let c = speed_of_sound_m_per_s(cond.temperature_c, cond.relative_humidity_pct, cond.pressure_kpa);
+    let mut profiles = Vec::with_capacity(calls.len());
+
+    let mut bat_count = 0usize;
+    let mut sum_overlap = 0.0f64;
+    let mut sum_rmax = 0.0f64;
+    let mut rmax_cnt = 0usize;
+    let mut sum_ofw = 0.0f64;
+    let mut ofw_cnt = 0usize;
+    let mut sum_duty = 0.0f64;
+    let mut duty_cnt = 0usize;
+    let mut sum_doppler = 0.0f64;
+
+    let mut open_space_count = 0usize;
+    let mut edge_space_count = 0usize;
+    let mut narrow_space_count = 0usize;
+    let mut high_duty_cf_dsc_count = 0usize;
+
+    for ev in calls {
+        let dur_s = (ev.duration_ms.max(0.1)) * 0.001;
+        let overlap_m = 0.5 * c * dur_s;
+        let max_unamb_m = ev
+            .ipi_ms
+            .filter(|&ipi| ipi > 0.5)
+            .map(|ipi| 0.5 * c * (ipi * 0.001));
+        let ofw_m = max_unamb_m.map(|rm| (rm - overlap_m).max(0.0));
+        let duty_pct = ev
+            .ipi_ms
+            .filter(|&ipi| ipi > 0.5)
+            .map(|ipi| ((ev.duration_ms / ipi) * 100.0).clamp(0.0, 100.0));
+        // Two-way Doppler shift sensitivity (kHz per m/s of target/flight velocity)
+        let doppler_khz_per_mps = (2.0 * ev.f_peak_khz) / c.max(100.0);
+
+        let domain_str = match ev.domain {
+            TaxonDomain::BatChiroptera => "Bat",
+            TaxonDomain::BirdAves => "Bird",
+        };
+
+        let clutter_guild = if ev.domain == TaxonDomain::BirdAves {
+            "Avian Vocalization".to_string()
+        } else {
+            bat_count += 1;
+            sum_overlap += overlap_m;
+            sum_doppler += doppler_khz_per_mps;
+            if let Some(rm) = max_unamb_m {
+                sum_rmax += rm;
+                rmax_cnt += 1;
+            }
+            if let Some(ofw) = ofw_m {
+                sum_ofw += ofw;
+                ofw_cnt += 1;
+            }
+            if let Some(dc) = duty_pct {
+                sum_duty += dc;
+                duty_cnt += 1;
+            }
+
+            let is_high_duty_cf = ev.topology == CallShapeTopology::FmCfFm
+                || duty_pct.map(|dc| dc >= 35.0).unwrap_or(false);
+            if is_high_duty_cf {
+                high_duty_cf_dsc_count += 1;
+                "High-Duty CF-FM (DSC)".to_string()
+            } else if overlap_m > 2.0 {
+                open_space_count += 1;
+                "Open Space".to_string()
+            } else if overlap_m >= 0.85 {
+                edge_space_count += 1;
+                "Edge Space".to_string()
+            } else {
+                narrow_space_count += 1;
+                "Narrow / Clutter Space".to_string()
+            }
+        };
+
+        profiles.push(CallKinematicsProfile {
+            call_id: ev.id,
+            species_code: ev.primary_code().to_string(),
+            domain: domain_str.to_string(),
+            topology: ev.topology.code().to_string(),
+            duration_ms: ev.duration_ms,
+            ipi_ms: ev.ipi_ms,
+            peak_freq_khz: ev.f_peak_khz,
+            overlap_distance_m: overlap_m,
+            max_unambiguous_range_m: max_unamb_m,
+            overlap_free_window_m: ofw_m,
+            duty_cycle_pct: duty_pct,
+            doppler_sensitivity_khz_per_mps: doppler_khz_per_mps,
+            clutter_guild,
+        });
+    }
+
+    let dominant_foraging_guild = if bat_count == 0 {
+        if calls.is_empty() {
+            "No Calls".to_string()
+        } else {
+            "Avian-Dominated".to_string()
+        }
+    } else {
+        let counts = [
+            ("High-Duty CF-FM (DSC)", high_duty_cf_dsc_count),
+            ("Open Space", open_space_count),
+            ("Edge Space", edge_space_count),
+            ("Narrow / Clutter Space", narrow_space_count),
+        ];
+        counts
+            .into_iter()
+            .max_by_key(|&(_, n)| n)
+            .map(|(label, _)| label.to_string())
+            .unwrap_or_else(|| "Edge Space".to_string())
+    };
+
+    EcholocationKinematicsSummary {
+        speed_of_sound_m_per_s: c,
+        bat_calls_analyzed: bat_count,
+        mean_overlap_distance_m: if bat_count > 0 {
+            sum_overlap / bat_count as f64
+        } else {
+            0.0
+        },
+        mean_max_unambiguous_range_m: if rmax_cnt > 0 {
+            Some(sum_rmax / rmax_cnt as f64)
+        } else {
+            None
+        },
+        mean_overlap_free_window_m: if ofw_cnt > 0 {
+            Some(sum_ofw / ofw_cnt as f64)
+        } else {
+            None
+        },
+        mean_duty_cycle_pct: if duty_cnt > 0 {
+            Some(sum_duty / duty_cnt as f64)
+        } else {
+            None
+        },
+        mean_doppler_sensitivity_khz_per_mps: if bat_count > 0 {
+            sum_doppler / bat_count as f64
+        } else {
+            0.0
+        },
+        open_space_count,
+        edge_space_count,
+        narrow_space_count,
+        high_duty_cf_dsc_count,
+        dominant_foraging_guild,
+        call_profiles: profiles,
+    }
+}
+
+pub fn format_echolocation_kinematics_csv(summary: &EcholocationKinematicsSummary) -> String {
+    let mut out = String::from(
+        "call_id,species_code,domain,topology,duration_ms,ipi_ms,peak_freq_khz,sound_speed_mps,overlap_distance_m,max_unambiguous_range_m,overlap_free_window_m,duty_cycle_pct,doppler_khz_per_mps,clutter_guild\r\n",
+    );
+    for p in &summary.call_profiles {
+        let ipi_str = p
+            .ipi_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        let rmax_str = p
+            .max_unambiguous_range_m
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        let ofw_str = p
+            .overlap_free_window_m
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        let dc_str = p
+            .duty_cycle_pct
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{},{},{},{},{:.2},{},{:.3},{:.2},{:.3},{},{},{},{:.4},{}\r\n",
+            p.call_id,
+            csv_escape(&p.species_code),
+            csv_escape(&p.domain),
+            csv_escape(&p.topology),
+            p.duration_ms,
+            ipi_str,
+            p.peak_freq_khz,
+            summary.speed_of_sound_m_per_s,
+            p.overlap_distance_m,
+            rmax_str,
+            ofw_str,
+            dc_str,
+            p.doppler_sensitivity_khz_per_mps,
+            csv_escape(&p.clutter_guild),
+        ));
+    }
+    out
+}
+
+pub fn export_echolocation_kinematics_csv(
+    path: &Path,
+    summary: &EcholocationKinematicsSummary,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating kinematics CSV directory: {e}"))?;
+        }
+    }
+    fs::write(path, format_echolocation_kinematics_csv(summary))
+        .map_err(|e| format!("Write kinematics CSV failed: {e}"))
+}
+
 pub fn build_recording_inspection_report(
     source_name: &str,
     sample_rate_hz: u32,
@@ -1324,6 +1586,7 @@ pub fn build_recording_inspection_report_with_conditions(
     let band_energy_budget = compute_acoustic_band_budget(spec);
     let guild_biodiversity = compute_guild_biodiversity(calls, harmonics, clusters, duration_s);
     let atmospheric_detection = compute_atmospheric_detection_summary(calls, atmo);
+    let echolocation_kinematics = compute_echolocation_kinematics(calls, atmo);
     let bat_calls = calls
         .iter()
         .filter(|c| c.domain == TaxonDomain::BatChiroptera)
@@ -1361,6 +1624,7 @@ pub fn build_recording_inspection_report_with_conditions(
         band_energy_budget,
         guild_biodiversity,
         atmospheric_detection,
+        echolocation_kinematics,
         guano: guano.cloned(),
         soundscape_indices: indices.clone(),
         cluster_report: clusters.clone(),
@@ -1607,6 +1871,39 @@ mod tests {
         assert!(summary.mean_detection_range_m > 0.0);
         let csv = format_atmospheric_detection_csv(&summary);
         assert!(csv.contains("absorption_db_per_m,attenuation_10m_db,max_detection_range_m"));
+        assert!(csv.lines().count() >= 2);
+    }
+
+    #[test]
+    fn echolocation_kinematics_computes_overlap_window_doppler_and_clutter_guilds() {
+        let c0 = speed_of_sound_m_per_s(0.0, 0.0, 101.325);
+        let c20 = speed_of_sound_m_per_s(20.0, 60.0, 101.325);
+        assert!((c0 - 331.3).abs() < 0.2);
+        assert!(c20 > 343.0 && c20 < 345.0);
+
+        let rec = synthesize_preset(BuiltinPreset::B1MyluFeedingBuzz);
+        let spec = compute_stft(
+            &rec.samples,
+            rec.sample_rate_hz,
+            StftConfig {
+                fft_size: 512,
+                hop_size: 64,
+                ..Default::default()
+            },
+        );
+        let calls = extract_calls(&rec.samples, &spec, DetectorConfig::default());
+        let cond = AtmosphericAcousticConditions::default();
+        let kin = compute_echolocation_kinematics(&calls, &cond);
+        assert_eq!(kin.call_profiles.len(), calls.len());
+        assert!(kin.bat_calls_analyzed > 0);
+        assert!(kin.mean_overlap_distance_m > 0.05 && kin.mean_overlap_distance_m < 5.0);
+        assert!(kin.mean_doppler_sensitivity_khz_per_mps > 0.10);
+        if let Some(p) = kin.call_profiles.first() {
+            let expected_ov = 0.5 * kin.speed_of_sound_m_per_s * (p.duration_ms * 0.001);
+            assert!((p.overlap_distance_m - expected_ov).abs() < 1e-6);
+        }
+        let csv = format_echolocation_kinematics_csv(&kin);
+        assert!(csv.contains("overlap_distance_m,max_unambiguous_range_m,overlap_free_window_m"));
         assert!(csv.lines().count() >= 2);
     }
 }

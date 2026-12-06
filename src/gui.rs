@@ -28,8 +28,9 @@ use crate::dsp::{
 };
 use crate::exporters::{
     analyze_call_bouts, build_recording_inspection_report, compute_acoustic_band_budget,
-    compute_atmospheric_detection_summary, compute_guild_biodiversity,
-    export_atmospheric_detection_csv, export_classifier_diagnostic_files,
+    compute_atmospheric_detection_summary, compute_echolocation_kinematics,
+    compute_guild_biodiversity, export_atmospheric_detection_csv,
+    export_classifier_diagnostic_files, export_echolocation_kinematics_csv,
     export_recording_inspection_json, write_calls_csv, write_raven_selection_table,
     AtmosphericAcousticConditions, BatchClassifierDiagnosticReport, SignedWorksetEnvelope,
     WorksetPayload,
@@ -73,6 +74,7 @@ pub enum SonoPaletteAction {
     ExportClassifierDiagnostic,
     ExportInspectionJson,
     ExportAtmosphericRangeCsv,
+    ExportEcholocationKinematicsCsv,
     ExportSessionBundle,
     ExportRavenTable,
     ExportCallsCsv,
@@ -1471,6 +1473,7 @@ impl SonoWingApp {
         cmds.push(("Export: Batch Classifier SNR & Confusion Matrix (JSON + CSV)", "Exports", SonoPaletteAction::ExportClassifierDiagnostic));
         cmds.push(("Export: Full Inspection Report JSON (Bouts, IPI CV, Soundscape, GUANO)", "Exports", SonoPaletteAction::ExportInspectionJson));
         cmds.push(("Export: ISO 9613-1 Atmospheric Attenuation & Active-Space Range CSV", "Exports", SonoPaletteAction::ExportAtmosphericRangeCsv));
+        cmds.push(("Export: Echolocation Clutter, Overlap Window (OFW) & Doppler Kinematics CSV", "Exports", SonoPaletteAction::ExportEcholocationKinematicsCsv));
         cmds.push(("Export: Full Session Bundle (Raven + CSV + Inspection JSON)", "Exports", SonoPaletteAction::ExportSessionBundle));
         cmds.push(("Export: Raven Pro 1.6 Selection Table (.selections.txt)", "Exports", SonoPaletteAction::ExportRavenTable));
         cmds.push(("Export: NABat / Avian Summary CSV", "Exports", SonoPaletteAction::ExportCallsCsv));
@@ -1572,6 +1575,9 @@ impl SonoWingApp {
             SonoPaletteAction::ExportAtmosphericRangeCsv => {
                 self.export_atmospheric_range_csv();
             }
+            SonoPaletteAction::ExportEcholocationKinematicsCsv => {
+                self.export_echolocation_kinematics_csv();
+            }
             SonoPaletteAction::ExportSessionBundle => {
                 self.export_raven_and_csv(true, true);
                 self.export_inspection_json();
@@ -1662,6 +1668,35 @@ impl SonoWingApp {
             }
             Err(e) => {
                 self.status_banner = format!("Atmospheric range CSV export error: {e}");
+            }
+        }
+    }
+
+    pub fn export_echolocation_kinematics_csv(&mut self) {
+        let dir = self.resolved_export_dir();
+        let stem = self
+            .raw_recording
+            .source_name
+            .trim_end_matches(".wav")
+            .trim_end_matches(".zc")
+            .replace([' ', '/', '\\', ':'], "_");
+        let out_path = dir.join(format!("{stem}_echolocation_kinematics.csv"));
+        let cond = AtmosphericAcousticConditions {
+            min_detection_snr_db: self.detector_cfg.snr_threshold_db as f64,
+            ..Default::default()
+        };
+        let summary = compute_echolocation_kinematics(&self.detected_calls, &cond);
+        match export_echolocation_kinematics_csv(&out_path, &summary) {
+            Ok(()) => {
+                self.status_banner = format!(
+                    "Exported echolocation kinematics CSV ({} calls, guild {}) -> {}",
+                    summary.call_profiles.len(),
+                    summary.dominant_foraging_guild,
+                    out_path.display()
+                );
+            }
+            Err(e) => {
+                self.status_banner = format!("Echolocation kinematics CSV export error: {e}");
             }
         }
     }
@@ -3689,8 +3724,10 @@ impl SonoWingApp {
             ..Default::default()
         };
         let atmo = compute_atmospheric_detection_summary(&self.detected_calls, &atmo_cond);
+        let kin = compute_echolocation_kinematics(&self.detected_calls, &atmo_cond);
         let mut export_json_clicked = false;
         let mut export_atmo_clicked = false;
+        let mut export_kin_clicked = false;
         let mut export_bundle_clicked = false;
         ui.columns(2, |cols| {
             egui::Grid::new("eco_indices_grid")
@@ -3783,6 +3820,21 @@ impl SonoWingApp {
                     ));
                     ui.small("Ultrasonic molecular absorption & active-space radius");
                     ui.end_row();
+
+                    ui.label("Clutter & OFW Kinematics");
+                    let ofw_txt = kin
+                        .mean_overlap_free_window_m
+                        .map(|v| format!("{v:.1}m"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    ui.monospace(format!(
+                        "Ov {:.2}m | OFW {} | {:.2} kHz/(m/s) | {}",
+                        kin.mean_overlap_distance_m,
+                        ofw_txt,
+                        kin.mean_doppler_sensitivity_khz_per_mps,
+                        kin.dominant_foraging_guild
+                    ));
+                    ui.small("Schnitzler-Kalko overlap zone, OFW & Doppler guild");
+                    ui.end_row();
                 });
 
             cols[0].add_space(4.0);
@@ -3799,6 +3851,9 @@ impl SonoWingApp {
                 }
                 if ui.small_button("Export Atmo CSV").clicked() {
                     export_atmo_clicked = true;
+                }
+                if ui.small_button("Export Kinematics CSV").clicked() {
+                    export_kin_clicked = true;
                 }
                 if ui.small_button("Export Full Bundle").clicked() {
                     export_bundle_clicked = true;
@@ -3823,6 +3878,8 @@ impl SonoWingApp {
             self.export_inspection_json();
         } else if export_atmo_clicked {
             self.export_atmospheric_range_csv();
+        } else if export_kin_clicked {
+            self.export_echolocation_kinematics_csv();
         } else if export_json_clicked {
             self.export_inspection_json();
         }

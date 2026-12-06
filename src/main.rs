@@ -27,8 +27,9 @@ use sonowing::call_extractor::{extract_calls, DetectionMode, DetectorConfig, Tax
 use sonowing::dsp::{compute_stft, StftConfig};
 use sonowing::exporters::{
     build_recording_inspection_report, build_recording_inspection_report_with_conditions,
-    compute_atmospheric_detection_summary, csv_escape, export_atmospheric_detection_csv,
-    export_classifier_diagnostic_files, export_recording_inspection_json, write_calls_csv,
+    compute_atmospheric_detection_summary, compute_echolocation_kinematics, csv_escape,
+    export_atmospheric_detection_csv, export_classifier_diagnostic_files,
+    export_echolocation_kinematics_csv, export_recording_inspection_json, write_calls_csv,
     write_raven_selection_table, AtmosphericAcousticConditions,
 };
 use sonowing::gui::{load_any_bioacoustic_path, render_headless_screenshot, SonoWingApp};
@@ -97,6 +98,9 @@ enum Commands {
         /// Optional output path for ISO 9613-1 per-call atmospheric attenuation & active-space detection range CSV.
         #[arg(long)]
         atmo_csv_out: Option<PathBuf>,
+        /// Optional output path for Schnitzler-Kalko pulse-echo overlap, OFW, duty cycle & Doppler kinematics CSV.
+        #[arg(long)]
+        kinematics_csv_out: Option<PathBuf>,
         /// Ambient air temperature in °C for ISO 9613-1 ultrasonic atmospheric absorption.
         #[arg(long, default_value_t = 20.0)]
         temp_c: f64,
@@ -256,6 +260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             csv_out,
             json_out,
             atmo_csv_out,
+            kinematics_csv_out,
             temp_c,
             rh_pct,
             save_slot,
@@ -273,6 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 csv_out.as_deref(),
                 json_out.as_deref(),
                 atmo_csv_out.as_deref(),
+                kinematics_csv_out.as_deref(),
                 &atmo_cond,
                 save_slot.as_deref(),
                 &cli.db,
@@ -442,6 +448,7 @@ fn run_inspect(
     csv_out: Option<&Path>,
     json_out: Option<&Path>,
     atmo_csv_out: Option<&Path>,
+    kinematics_csv_out: Option<&Path>,
     atmo_cond: &AtmosphericAcousticConditions,
     save_slot: Option<&str>,
     db_path: &Path,
@@ -559,6 +566,26 @@ fn run_inspect(
             "Wrote ISO 9613-1 range CSV ({} calls) -> {}",
             atmo_summary.call_profiles.len(),
             ap.display()
+        );
+    }
+    let kin_summary = compute_echolocation_kinematics(&calls, atmo_cond);
+    println!(
+        "Kinematics  : c={:.1} m/s | Overlap={:.2} m | OFW={} | Doppler={:.3} kHz/(m/s) | Guild={}",
+        kin_summary.speed_of_sound_m_per_s,
+        kin_summary.mean_overlap_distance_m,
+        kin_summary
+            .mean_overlap_free_window_m
+            .map(|v| format!("{v:.2} m"))
+            .unwrap_or_else(|| "n/a".to_string()),
+        kin_summary.mean_doppler_sensitivity_khz_per_mps,
+        kin_summary.dominant_foraging_guild,
+    );
+    if let Some(kp) = kinematics_csv_out {
+        export_echolocation_kinematics_csv(kp, &kin_summary)?;
+        println!(
+            "Wrote echolocation kinematics CSV ({} calls) -> {}",
+            kin_summary.call_profiles.len(),
+            kp.display()
         );
     }
     if let Some(jp) = json_out {
