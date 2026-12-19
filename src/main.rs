@@ -27,7 +27,8 @@ use sonowing::call_extractor::{extract_calls, DetectionMode, DetectorConfig, Tax
 use sonowing::dsp::{compute_stft, StftConfig};
 use sonowing::exporters::{
     build_recording_inspection_report, build_recording_inspection_report_with_conditions,
-    compute_atmospheric_detection_summary, compute_echolocation_kinematics, csv_escape,
+    compute_acoustic_niche_partitioning, compute_atmospheric_detection_summary,
+    compute_echolocation_kinematics, csv_escape, export_acoustic_niche_csv,
     export_atmospheric_detection_csv, export_classifier_diagnostic_files,
     export_echolocation_kinematics_csv, export_recording_inspection_json, write_calls_csv,
     write_raven_selection_table, AtmosphericAcousticConditions,
@@ -101,6 +102,9 @@ enum Commands {
         /// Optional output path for Schnitzler-Kalko pulse-echo overlap, OFW, duty cycle & Doppler kinematics CSV.
         #[arg(long)]
         kinematics_csv_out: Option<PathBuf>,
+        /// Optional output path for Krause/Pianka acoustic niche partitioning, TBP & jamming-risk CSV.
+        #[arg(long)]
+        niche_csv_out: Option<PathBuf>,
         /// Ambient air temperature in °C for ISO 9613-1 ultrasonic atmospheric absorption.
         #[arg(long, default_value_t = 20.0)]
         temp_c: f64,
@@ -261,6 +265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             json_out,
             atmo_csv_out,
             kinematics_csv_out,
+            niche_csv_out,
             temp_c,
             rh_pct,
             save_slot,
@@ -279,6 +284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json_out.as_deref(),
                 atmo_csv_out.as_deref(),
                 kinematics_csv_out.as_deref(),
+                niche_csv_out.as_deref(),
                 &atmo_cond,
                 save_slot.as_deref(),
                 &cli.db,
@@ -449,6 +455,7 @@ fn run_inspect(
     json_out: Option<&Path>,
     atmo_csv_out: Option<&Path>,
     kinematics_csv_out: Option<&Path>,
+    niche_csv_out: Option<&Path>,
     atmo_cond: &AtmosphericAcousticConditions,
     save_slot: Option<&str>,
     db_path: &Path,
@@ -586,6 +593,25 @@ fn run_inspect(
             "Wrote echolocation kinematics CSV ({} calls) -> {}",
             kin_summary.call_profiles.len(),
             kp.display()
+        );
+    }
+    let niche_summary = compute_acoustic_niche_partitioning(&calls);
+    println!(
+        "Niche Part. : {} taxa ({} pairs) | Pianka O_jk={:.3} | Partition={:.3} | Mean TBP={:.1} | JAR Pairs={}",
+        niche_summary.taxon_count,
+        niche_summary.pair_count,
+        niche_summary.mean_pianka_overlap,
+        niche_summary.spectral_partitioning_index,
+        niche_summary.mean_time_bandwidth_product,
+        niche_summary.jamming_risk_pairs,
+    );
+    if let Some(np) = niche_csv_out {
+        export_acoustic_niche_csv(np, &niche_summary)?;
+        println!(
+            "Wrote acoustic niche partitioning CSV ({} taxa, {} pairs) -> {}",
+            niche_summary.taxon_count,
+            niche_summary.pair_count,
+            np.display()
         );
     }
     if let Some(jp) = json_out {

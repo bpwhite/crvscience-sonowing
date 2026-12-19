@@ -808,6 +808,7 @@ pub struct RecordingInspectionReport {
     pub guild_biodiversity: GuildBiodiversitySummary,
     pub atmospheric_detection: AtmosphericDetectionSummary,
     pub echolocation_kinematics: EcholocationKinematicsSummary,
+    pub niche_partitioning: AcousticNicheOverlapSummary,
     pub guano: Option<GuanoMetadata>,
     pub soundscape_indices: SoundscapeIndices,
     pub cluster_report: RepertoireClusterReport,
@@ -1544,6 +1545,330 @@ pub fn export_echolocation_kinematics_csv(
         .map_err(|e| format!("Write kinematics CSV failed: {e}"))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaxonAcousticNicheProfile {
+    pub species_code: String,
+    pub domain: String,
+    pub call_count: usize,
+    pub mean_f_peak_khz: f64,
+    pub min_f_khz: f64,
+    pub max_f_khz: f64,
+    pub mean_bandwidth_khz: f64,
+    pub mean_duration_ms: f64,
+    /// Time-Bandwidth Product (`TBP = BW_hz * duration_s`), bounded below by Gabor limit `1/(4*pi) ~ 0.0796`.
+    pub mean_time_bandwidth_product: f64,
+    /// Mean octave span (`log2(f_max / f_min)`), quantifying FM sweep modulation breadth.
+    pub mean_octave_span: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaxonNicheOverlapPair {
+    pub taxon_a: String,
+    pub taxon_b: String,
+    pub spectral_jaccard: f64,
+    /// Pianka's symmetric niche overlap index `O_jk = sum(p_i q_i) / sqrt(sum p_i^2 * sum q_i^2)` in `[0, 1]`.
+    pub pianka_overlap_o_jk: f64,
+    /// Fraction of calls from either taxon occurring within `<= 150 ms` of the other taxon.
+    pub temporal_cooccurrence_rate: f64,
+    /// Combined spectral-temporal jamming risk (`pianka_overlap_o_jk * (0.35 + 0.65 * temporal_cooccurrence_rate)`).
+    pub jamming_risk_score: f64,
+    pub partition_regime: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcousticNicheOverlapSummary {
+    pub taxon_count: usize,
+    pub pair_count: usize,
+    pub mean_pianka_overlap: f64,
+    /// Acoustic Niche Partitioning Index (`1.0 - mean_pianka_overlap` in `[0, 1]`).
+    pub spectral_partitioning_index: f64,
+    pub mean_time_bandwidth_product: f64,
+    pub jamming_risk_pairs: usize,
+    pub taxon_niches: Vec<TaxonAcousticNicheProfile>,
+    pub pairwise_overlaps: Vec<TaxonNicheOverlapPair>,
+}
+
+/// Computes Pianka's (1973) symmetric niche overlap index `O_jk` in `[0, 1]` between two
+/// non-negative resource utilization vectors (e.g., spectral-bin occupancy profiles).
+pub fn pianka_niche_overlap(p: &[f64], q: &[f64]) -> f64 {
+    let n = p.len().min(q.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut num = 0.0_f64;
+    let mut p2 = 0.0_f64;
+    let mut q2 = 0.0_f64;
+    for i in 0..n {
+        let pi = p[i].max(0.0);
+        let qi = q[i].max(0.0);
+        num += pi * qi;
+        p2 += pi * pi;
+        q2 += qi * qi;
+    }
+    let denom = (p2 * q2).sqrt();
+    if denom > 1e-15 {
+        (num / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates Krause (1993) Acoustic Niche Partitioning, Pianka (1973) spectral overlap `O_jk`,
+/// Gabor Time-Bandwidth Product (`TBP = BW_hz * dur_s`), and temporal jamming-avoidance risk
+/// across all detected taxonomic groups.
+pub fn compute_acoustic_niche_partitioning(
+    calls: &[DetectedCallEvent],
+) -> AcousticNicheOverlapSummary {
+    if calls.is_empty() {
+        return AcousticNicheOverlapSummary {
+            taxon_count: 0,
+            pair_count: 0,
+            mean_pianka_overlap: 0.0,
+            spectral_partitioning_index: 1.0,
+            mean_time_bandwidth_product: 0.0,
+            jamming_risk_pairs: 0,
+            taxon_niches: Vec::new(),
+            pairwise_overlaps: Vec::new(),
+        };
+    }
+
+    let mut groups: BTreeMap<String, Vec<&DetectedCallEvent>> = BTreeMap::new();
+    let mut global_f_min = f64::INFINITY;
+    let mut global_f_max = 0.0_f64;
+    let mut global_tbp_sum = 0.0_f64;
+
+    for ev in calls {
+        let code = ev.primary_code().to_string();
+        groups.entry(code).or_default().push(ev);
+        let lo = ev.f_min_khz.min(ev.f_max_khz).max(0.05);
+        let hi = ev.f_max_khz.max(ev.f_min_khz).max(lo + 0.05);
+        global_f_min = global_f_min.min(lo);
+        global_f_max = global_f_max.max(hi);
+        let bw_hz = (ev.bandwidth_khz.max(hi - lo) * 1_000.0).max(50.0);
+        let dur_s = (ev.duration_ms * 0.001).max(1e-4);
+        global_tbp_sum += bw_hz * dur_s;
+    }
+
+    let mean_time_bandwidth_product = global_tbp_sum / (calls.len() as f64);
+
+    // 32 log-spaced spectral niche bins spanning [global_f_min, global_f_max]
+    const NUM_NICHE_BINS: usize = 32;
+    let log_lo = global_f_min.max(0.05).ln();
+    let log_hi = (global_f_max.max(global_f_min + 0.1)).ln();
+    let log_span = (log_hi - log_lo).max(1e-6);
+
+    let mut taxon_niches = Vec::with_capacity(groups.len());
+    let mut taxon_hists: Vec<(String, [f64; NUM_NICHE_BINS], f64, f64, Vec<(f64, f64)>)> =
+        Vec::with_capacity(groups.len());
+
+    for (code, evs) in &groups {
+        let cnt = evs.len();
+        let n_f = cnt as f64;
+        let mut sum_fpeak = 0.0_f64;
+        let mut min_f = f64::INFINITY;
+        let mut max_f = 0.0_f64;
+        let mut sum_bw = 0.0_f64;
+        let mut sum_dur = 0.0_f64;
+        let mut sum_tbp = 0.0_f64;
+        let mut sum_oct = 0.0_f64;
+        let mut bat_n = 0usize;
+        let mut hist = [0.0_f64; NUM_NICHE_BINS];
+        let mut intervals = Vec::with_capacity(cnt);
+
+        for ev in evs {
+            let lo = ev.f_min_khz.min(ev.f_max_khz).max(0.05);
+            let hi = ev.f_max_khz.max(ev.f_min_khz).max(lo + 0.05);
+            let bw_khz = ev.bandwidth_khz.max(hi - lo).max(0.05);
+            sum_fpeak += ev.f_peak_khz;
+            min_f = min_f.min(lo);
+            max_f = max_f.max(hi);
+            sum_bw += bw_khz;
+            sum_dur += ev.duration_ms;
+            sum_tbp += (bw_khz * 1_000.0) * (ev.duration_ms * 0.001).max(1e-4);
+            sum_oct += (hi / lo).max(1.0).log2();
+            if ev.domain == TaxonDomain::BatChiroptera {
+                bat_n += 1;
+            }
+            intervals.push((ev.begin_time_s, ev.end_time_s));
+
+            let b0 = ((((lo.ln() - log_lo) / log_span) * (NUM_NICHE_BINS as f64)).floor() as isize)
+                .clamp(0, (NUM_NICHE_BINS - 1) as isize) as usize;
+            let b1 = ((((hi.ln() - log_lo) / log_span) * (NUM_NICHE_BINS as f64)).floor() as isize)
+                .clamp(0, (NUM_NICHE_BINS - 1) as isize) as usize;
+            let span_bins = (b1.saturating_sub(b0) + 1) as f64;
+            for b in b0..=b1 {
+                hist[b] += 1.0 / span_bins;
+            }
+        }
+
+        let h_sum: f64 = hist.iter().sum();
+        if h_sum > 1e-12 {
+            for v in &mut hist {
+                *v /= h_sum;
+            }
+        }
+
+        let domain = if bat_n * 2 >= cnt {
+            "Chiroptera".to_string()
+        } else {
+            "Aves".to_string()
+        };
+
+        taxon_niches.push(TaxonAcousticNicheProfile {
+            species_code: code.clone(),
+            domain,
+            call_count: cnt,
+            mean_f_peak_khz: sum_fpeak / n_f,
+            min_f_khz: min_f,
+            max_f_khz: max_f,
+            mean_bandwidth_khz: sum_bw / n_f,
+            mean_duration_ms: sum_dur / n_f,
+            mean_time_bandwidth_product: sum_tbp / n_f,
+            mean_octave_span: sum_oct / n_f,
+        });
+        taxon_hists.push((code.clone(), hist, min_f, max_f, intervals));
+    }
+
+    let mut pairwise_overlaps = Vec::new();
+    let mut pianka_sum = 0.0_f64;
+    let mut jamming_risk_pairs = 0usize;
+
+    for i in 0..taxon_hists.len() {
+        for j in (i + 1)..taxon_hists.len() {
+            let (ref code_a, ref hist_a, min_a, max_a, ref int_a) = taxon_hists[i];
+            let (ref code_b, ref hist_b, min_b, max_b, ref int_b) = taxon_hists[j];
+
+            let inter_lo = min_a.max(min_b);
+            let inter_hi = max_a.min(max_b);
+            let inter_w = (inter_hi - inter_lo).max(0.0);
+            let union_w = (max_a.max(max_b) - min_a.min(min_b)).max(1e-6);
+            let spectral_jaccard = (inter_w / union_w).clamp(0.0, 1.0);
+
+            let pianka = pianka_niche_overlap(hist_a, hist_b);
+
+            // Temporal co-occurrence within 150 ms window
+            let prox_s = 0.150_f64;
+            let near_a = int_a
+                .iter()
+                .filter(|&&(a0, a1)| {
+                    int_b
+                        .iter()
+                        .any(|&(b0, b1)| a0 <= b1 + prox_s && b0 <= a1 + prox_s)
+                })
+                .count();
+            let near_b = int_b
+                .iter()
+                .filter(|&&(b0, b1)| {
+                    int_a
+                        .iter()
+                        .any(|&(a0, a1)| b0 <= a1 + prox_s && a0 <= b1 + prox_s)
+                })
+                .count();
+            let denom_calls = (int_a.len() + int_b.len()).max(1) as f64;
+            let temporal_cooccurrence_rate = ((near_a + near_b) as f64 / denom_calls).clamp(0.0, 1.0);
+
+            let jamming_risk_score =
+                (pianka * (0.35 + 0.65 * temporal_cooccurrence_rate)).clamp(0.0, 1.0);
+            let partition_regime = if jamming_risk_score >= 0.45 {
+                jamming_risk_pairs += 1;
+                "Jamming Risk (JAR)".to_string()
+            } else if pianka >= 0.25 {
+                "Moderate Overlap".to_string()
+            } else {
+                "Partitioned".to_string()
+            };
+
+            pianka_sum += pianka;
+            pairwise_overlaps.push(TaxonNicheOverlapPair {
+                taxon_a: code_a.clone(),
+                taxon_b: code_b.clone(),
+                spectral_jaccard,
+                pianka_overlap_o_jk: pianka,
+                temporal_cooccurrence_rate,
+                jamming_risk_score,
+                partition_regime,
+            });
+        }
+    }
+
+    let pair_count = pairwise_overlaps.len();
+    let mean_pianka_overlap = if pair_count > 0 {
+        (pianka_sum / pair_count as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let spectral_partitioning_index = (1.0 - mean_pianka_overlap).clamp(0.0, 1.0);
+
+    AcousticNicheOverlapSummary {
+        taxon_count: taxon_niches.len(),
+        pair_count,
+        mean_pianka_overlap,
+        spectral_partitioning_index,
+        mean_time_bandwidth_product,
+        jamming_risk_pairs,
+        taxon_niches,
+        pairwise_overlaps,
+    }
+}
+
+pub fn format_acoustic_niche_csv(summary: &AcousticNicheOverlapSummary) -> String {
+    let mut out = String::from(
+        "record_type,taxon_a,taxon_b_or_domain,calls_or_pairs,f_min_or_jaccard,f_max_or_pianka,mean_bw_or_cooccur,mean_dur_or_jar_risk,mean_tbp_or_part_idx,octave_span_or_regime\r\n",
+    );
+    out.push_str(&format!(
+        "SUMMARY,COMMUNITY,ALL,{},{:.4},{:.4},{:.4},{},{:.3},{:.4}\r\n",
+        summary.taxon_count,
+        summary.mean_pianka_overlap,
+        summary.spectral_partitioning_index,
+        summary.mean_time_bandwidth_product,
+        summary.jamming_risk_pairs,
+        summary.mean_time_bandwidth_product,
+        summary.spectral_partitioning_index,
+    ));
+    for t in &summary.taxon_niches {
+        out.push_str(&format!(
+            "TAXON,{},{},{},{:.3},{:.3},{:.3},{:.2},{:.3},{:.3}\r\n",
+            csv_escape(&t.species_code),
+            csv_escape(&t.domain),
+            t.call_count,
+            t.min_f_khz,
+            t.max_f_khz,
+            t.mean_bandwidth_khz,
+            t.mean_duration_ms,
+            t.mean_time_bandwidth_product,
+            t.mean_octave_span,
+        ));
+    }
+    for p in &summary.pairwise_overlaps {
+        out.push_str(&format!(
+            "PAIR,{},{},1,{:.4},{:.4},{:.4},{:.4},{:.4},{}\r\n",
+            csv_escape(&p.taxon_a),
+            csv_escape(&p.taxon_b),
+            p.spectral_jaccard,
+            p.pianka_overlap_o_jk,
+            p.temporal_cooccurrence_rate,
+            p.jamming_risk_score,
+            1.0 - p.pianka_overlap_o_jk,
+            csv_escape(&p.partition_regime),
+        ));
+    }
+    out
+}
+
+pub fn export_acoustic_niche_csv(
+    path: &Path,
+    summary: &AcousticNicheOverlapSummary,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating acoustic niche CSV directory: {e}"))?;
+        }
+    }
+    fs::write(path, format_acoustic_niche_csv(summary))
+        .map_err(|e| format!("Write acoustic niche CSV failed: {e}"))
+}
+
 pub fn build_recording_inspection_report(
     source_name: &str,
     sample_rate_hz: u32,
@@ -1587,6 +1912,7 @@ pub fn build_recording_inspection_report_with_conditions(
     let guild_biodiversity = compute_guild_biodiversity(calls, harmonics, clusters, duration_s);
     let atmospheric_detection = compute_atmospheric_detection_summary(calls, atmo);
     let echolocation_kinematics = compute_echolocation_kinematics(calls, atmo);
+    let niche_partitioning = compute_acoustic_niche_partitioning(calls);
     let bat_calls = calls
         .iter()
         .filter(|c| c.domain == TaxonDomain::BatChiroptera)
@@ -1625,6 +1951,7 @@ pub fn build_recording_inspection_report_with_conditions(
         guild_biodiversity,
         atmospheric_detection,
         echolocation_kinematics,
+        niche_partitioning,
         guano: guano.cloned(),
         soundscape_indices: indices.clone(),
         cluster_report: clusters.clone(),
@@ -1905,5 +2232,45 @@ mod tests {
         let csv = format_echolocation_kinematics_csv(&kin);
         assert!(csv.contains("overlap_distance_m,max_unambiguous_range_m,overlap_free_window_m"));
         assert!(csv.lines().count() >= 2);
+    }
+
+    #[test]
+    fn acoustic_niche_partitioning_computes_pianka_overlap_tbp_and_csv() {
+        assert!((pianka_niche_overlap(&[0.5, 0.5, 0.0], &[0.5, 0.5, 0.0]) - 1.0).abs() < 1e-12);
+        assert!(pianka_niche_overlap(&[1.0, 0.0, 0.0], &[0.0, 0.0, 1.0]).abs() < 1e-12);
+
+        let rec = synthesize_preset(BuiltinPreset::M1RiparianBatAndBirdDual);
+        let spec = compute_stft(
+            &rec.samples,
+            rec.sample_rate_hz,
+            StftConfig {
+                fft_size: 512,
+                hop_size: 64,
+                ..Default::default()
+            },
+        );
+        let calls = extract_calls(&rec.samples, &spec, DetectorConfig::default());
+        let niche = compute_acoustic_niche_partitioning(&calls);
+        assert!(niche.taxon_count >= 2);
+        assert!(niche.pair_count >= 1);
+        assert!(niche.mean_time_bandwidth_product > 0.0795);
+        assert!((0.0..=1.0).contains(&niche.mean_pianka_overlap));
+        assert!(
+            (niche.spectral_partitioning_index - (1.0 - niche.mean_pianka_overlap)).abs() < 1e-12
+        );
+        // Riparian bat (ultrasonic) and bird (audible) must have at least one cleanly partitioned pair
+        assert!(
+            niche
+                .pairwise_overlaps
+                .iter()
+                .any(|p| p.pianka_overlap_o_jk < 0.15 && p.partition_regime == "Partitioned"),
+            "Expected ultrasonic bat vs audible bird pair to be spectrally partitioned: {:?}",
+            niche.pairwise_overlaps
+        );
+
+        let csv = format_acoustic_niche_csv(&niche);
+        assert!(csv.contains("SUMMARY,COMMUNITY,ALL"));
+        assert!(csv.contains("TAXON,"));
+        assert!(csv.contains("PAIR,"));
     }
 }
