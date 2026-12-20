@@ -29,11 +29,12 @@ use crate::dsp::{
 use crate::exporters::{
     analyze_call_bouts, build_recording_inspection_report, compute_acoustic_band_budget,
     compute_acoustic_niche_partitioning, compute_atmospheric_detection_summary,
-    compute_echolocation_kinematics, compute_guild_biodiversity, export_acoustic_niche_csv,
-    export_atmospheric_detection_csv, export_classifier_diagnostic_files,
-    export_echolocation_kinematics_csv, export_recording_inspection_json, write_calls_csv,
-    write_raven_selection_table, AtmosphericAcousticConditions, BatchClassifierDiagnosticReport,
-    SignedWorksetEnvelope, WorksetPayload,
+    compute_echolocation_kinematics, compute_guild_biodiversity, compute_prey_sonar_audit,
+    export_acoustic_niche_csv, export_atmospheric_detection_csv,
+    export_classifier_diagnostic_files, export_echolocation_kinematics_csv, export_prey_sonar_csv,
+    export_recording_inspection_json, write_calls_csv, write_raven_selection_table,
+    AtmosphericAcousticConditions, BatchClassifierDiagnosticReport, SignedWorksetEnvelope,
+    WorksetPayload,
 };
 use crate::harmonic_tracker::{analyze_harmonic_stacks, HarmonicStackProfile};
 use crate::live_mic::LiveMicEngine;
@@ -76,6 +77,7 @@ pub enum SonoPaletteAction {
     ExportAtmosphericRangeCsv,
     ExportEcholocationKinematicsCsv,
     ExportAcousticNicheCsv,
+    ExportPreySonarCsv,
     ExportSessionBundle,
     ExportRavenTable,
     ExportCallsCsv,
@@ -1476,6 +1478,7 @@ impl SonoWingApp {
         cmds.push(("Export: ISO 9613-1 Atmospheric Attenuation & Active-Space Range CSV", "Exports", SonoPaletteAction::ExportAtmosphericRangeCsv));
         cmds.push(("Export: Echolocation Clutter, Overlap Window (OFW) & Doppler Kinematics CSV", "Exports", SonoPaletteAction::ExportEcholocationKinematicsCsv));
         cmds.push(("Export: Acoustic Niche Partitioning, Pianka O_jk & TBP CSV", "Exports", SonoPaletteAction::ExportAcousticNicheCsv));
+        cmds.push(("Export: Rayleigh-Mie Active Sonar Prey-Detection Horizon CSV", "Exports", SonoPaletteAction::ExportPreySonarCsv));
         cmds.push(("Export: Full Session Bundle (Raven + CSV + Inspection JSON)", "Exports", SonoPaletteAction::ExportSessionBundle));
         cmds.push(("Export: Raven Pro 1.6 Selection Table (.selections.txt)", "Exports", SonoPaletteAction::ExportRavenTable));
         cmds.push(("Export: NABat / Avian Summary CSV", "Exports", SonoPaletteAction::ExportCallsCsv));
@@ -1582,6 +1585,9 @@ impl SonoWingApp {
             }
             SonoPaletteAction::ExportAcousticNicheCsv => {
                 self.export_acoustic_niche_csv();
+            }
+            SonoPaletteAction::ExportPreySonarCsv => {
+                self.export_prey_sonar_csv();
             }
             SonoPaletteAction::ExportSessionBundle => {
                 self.export_raven_and_csv(true, true);
@@ -1727,6 +1733,35 @@ impl SonoWingApp {
             }
             Err(e) => {
                 self.status_banner = format!("Acoustic niche CSV export error: {e}");
+            }
+        }
+    }
+
+    pub fn export_prey_sonar_csv(&mut self) {
+        let dir = self.resolved_export_dir();
+        let stem = self
+            .raw_recording
+            .source_name
+            .trim_end_matches(".wav")
+            .trim_end_matches(".zc")
+            .replace([' ', '/', '\\', ':'], "_");
+        let out_path = dir.join(format!("{stem}_prey_sonar.csv"));
+        let cond = AtmosphericAcousticConditions {
+            min_detection_snr_db: self.detector_cfg.snr_threshold_db as f64,
+            ..Default::default()
+        };
+        let summary = compute_prey_sonar_audit(&self.detected_calls, &cond);
+        match export_prey_sonar_csv(&out_path, &summary) {
+            Ok(()) => {
+                self.status_banner = format!(
+                    "Exported prey sonar CSV ({} calls, moth {:.2} m) -> {}",
+                    summary.call_profiles.len(),
+                    summary.mean_medium_moth_range_m,
+                    out_path.display()
+                );
+            }
+            Err(e) => {
+                self.status_banner = format!("Prey sonar CSV export error: {e}");
             }
         }
     }
@@ -3756,10 +3791,12 @@ impl SonoWingApp {
         let atmo = compute_atmospheric_detection_summary(&self.detected_calls, &atmo_cond);
         let kin = compute_echolocation_kinematics(&self.detected_calls, &atmo_cond);
         let niche = compute_acoustic_niche_partitioning(&self.detected_calls);
+        let sonar = compute_prey_sonar_audit(&self.detected_calls, &atmo_cond);
         let mut export_json_clicked = false;
         let mut export_atmo_clicked = false;
         let mut export_kin_clicked = false;
         let mut export_niche_clicked = false;
+        let mut export_sonar_clicked = false;
         let mut export_bundle_clicked = false;
         ui.columns(2, |cols| {
             egui::Grid::new("eco_indices_grid")
@@ -3878,6 +3915,17 @@ impl SonoWingApp {
                     ));
                     ui.small("Krause niche partitioning, Gabor TBP & JAR pair count");
                     ui.end_row();
+
+                    ui.label("Prey Sonar Horizon (Rayleigh-Mie)");
+                    ui.monospace(format!(
+                        "2mm {:.1}m | 6mm {:.1}m | 15mm {:.1}m | {:.0}%>Ov",
+                        sonar.mean_small_midge_range_m,
+                        sonar.mean_medium_moth_range_m,
+                        sonar.mean_large_beetle_range_m,
+                        sonar.positive_moth_margin_share * 100.0
+                    ));
+                    ui.small("Two-way sonar detection horizon (midge/moth/beetle) & OFW margin");
+                    ui.end_row();
                 });
 
             cols[0].add_space(4.0);
@@ -3900,6 +3948,9 @@ impl SonoWingApp {
                 }
                 if ui.small_button("Export Niche CSV").clicked() {
                     export_niche_clicked = true;
+                }
+                if ui.small_button("Export Sonar CSV").clicked() {
+                    export_sonar_clicked = true;
                 }
                 if ui.small_button("Export Full Bundle").clicked() {
                     export_bundle_clicked = true;
@@ -3928,6 +3979,8 @@ impl SonoWingApp {
             self.export_echolocation_kinematics_csv();
         } else if export_niche_clicked {
             self.export_acoustic_niche_csv();
+        } else if export_sonar_clicked {
+            self.export_prey_sonar_csv();
         } else if export_json_clicked {
             self.export_inspection_json();
         }

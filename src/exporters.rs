@@ -809,6 +809,7 @@ pub struct RecordingInspectionReport {
     pub atmospheric_detection: AtmosphericDetectionSummary,
     pub echolocation_kinematics: EcholocationKinematicsSummary,
     pub niche_partitioning: AcousticNicheOverlapSummary,
+    pub prey_sonar: PreySonarSummary,
     pub guano: Option<GuanoMetadata>,
     pub soundscape_indices: SoundscapeIndices,
     pub cluster_report: RepertoireClusterReport,
@@ -1869,6 +1870,272 @@ pub fn export_acoustic_niche_csv(
         .map_err(|e| format!("Write acoustic niche CSV failed: {e}"))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallPreySonarProfile {
+    pub call_id: usize,
+    pub species_code: String,
+    pub domain: String,
+    pub peak_freq_khz: f64,
+    pub wavelength_mm: f64,
+    pub rayleigh_cutoff_diam_mm: f64,
+    pub absorption_db_per_m: f64,
+    pub small_midge_ts_db: f64,
+    pub medium_moth_ts_db: f64,
+    pub large_beetle_ts_db: f64,
+    pub small_midge_range_m: f64,
+    pub medium_moth_range_m: f64,
+    pub large_beetle_range_m: f64,
+    pub overlap_distance_m: f64,
+    pub moth_overlap_margin_m: f64,
+    pub moth_reaction_time_ms: f64,
+    pub moth_scattering_regime: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreySonarSummary {
+    pub hearing_threshold_db_spl: f64,
+    pub reference_source_level_db_spl: f64,
+    pub flight_speed_mps: f64,
+    pub bat_calls_analyzed: usize,
+    pub mean_small_midge_range_m: f64,
+    pub mean_medium_moth_range_m: f64,
+    pub mean_large_beetle_range_m: f64,
+    pub max_medium_moth_range_m: f64,
+    pub mean_rayleigh_cutoff_diam_mm: f64,
+    pub positive_moth_margin_share: f64,
+    pub call_profiles: Vec<CallPreySonarProfile>,
+}
+
+/// Computes the Rayleigh-Mie backscattering target strength (dB re 1 at `ref_dist_m`, typically 0.1 m)
+/// for an idealized spherical insect prey of radius `prey_radius_m` at frequency `freq_hz`
+/// (Houston, Boonman & Jones 2004; Stilz & Schnitzler 2012).
+pub fn rayleigh_mie_target_strength_db(
+    freq_hz: f64,
+    prey_radius_m: f64,
+    speed_of_sound_mps: f64,
+    ref_dist_m: f64,
+) -> f64 {
+    let f = freq_hz.max(100.0);
+    let a = prey_radius_m.max(1e-5);
+    let c = speed_of_sound_mps.max(250.0);
+    let r0 = ref_dist_m.max(0.01);
+    let ka = 2.0 * std::f64::consts::PI * f * a / c;
+    let ka4 = ka.powi(4);
+    let sigma_bs = std::f64::consts::PI * a * a * (4.0 * ka4 / (1.0 + 4.0 * ka4));
+    let denom = 4.0 * std::f64::consts::PI * r0 * r0;
+    10.0 * (sigma_bs / denom).max(1e-30).log10()
+}
+
+/// Solves the two-way active bat sonar equation:
+/// `EL(r) = SL + TS(f, a) - 40 log10(r / r0) - 2 * alpha(f) * (r - r0) = hearing_threshold_db`
+/// for maximum prey detection distance `r` in meters.
+pub fn active_sonar_prey_range_m(
+    freq_hz: f64,
+    prey_radius_m: f64,
+    source_level_db: f64,
+    hearing_threshold_db: f64,
+    atmo: &AtmosphericAcousticConditions,
+) -> f64 {
+    let c = speed_of_sound_m_per_s(
+        atmo.temperature_c,
+        atmo.relative_humidity_pct,
+        atmo.pressure_kpa,
+    );
+    let r0 = 0.1_f64;
+    let ts_db = rayleigh_mie_target_strength_db(freq_hz, prey_radius_m, c, r0);
+    let alpha = iso9613_absorption_db_per_m(
+        freq_hz,
+        atmo.temperature_c,
+        atmo.relative_humidity_pct,
+        atmo.pressure_kpa,
+    );
+    let budget_db = source_level_db + ts_db - hearing_threshold_db;
+    if budget_db <= 0.0 {
+        return 0.0;
+    }
+
+    let two_way_tl = |r: f64| 40.0 * (r / r0).log10() + 2.0 * alpha * (r - r0);
+    let mut lo = r0;
+    let mut hi = r0 * 2.0;
+    while two_way_tl(hi) < budget_db && hi < 200.0 {
+        hi *= 2.0;
+    }
+    hi = hi.min(200.0);
+    if two_way_tl(hi) < budget_db {
+        return hi;
+    }
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if two_way_tl(mid) < budget_db {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+pub fn compute_prey_sonar_audit(
+    calls: &[DetectedCallEvent],
+    atmo: &AtmosphericAcousticConditions,
+) -> PreySonarSummary {
+    const HEARING_THRESHOLD_DB: f64 = 20.0;
+    const FLIGHT_SPEED_MPS: f64 = 5.0;
+    const SMALL_MIDGE_R_M: f64 = 0.002;
+    const MEDIUM_MOTH_R_M: f64 = 0.006;
+    const LARGE_BEETLE_R_M: f64 = 0.015;
+
+    let c = speed_of_sound_m_per_s(
+        atmo.temperature_c,
+        atmo.relative_humidity_pct,
+        atmo.pressure_kpa,
+    );
+    let r0 = 0.1_f64;
+    let sl_bat = atmo.bat_source_level_db_at_10cm;
+
+    let mut profiles = Vec::with_capacity(calls.len());
+    let mut bat_count = 0usize;
+    let mut midge_sum = 0.0_f64;
+    let mut moth_sum = 0.0_f64;
+    let mut beetle_sum = 0.0_f64;
+    let mut max_moth = 0.0_f64;
+    let mut cutoff_sum = 0.0_f64;
+    let mut positive_margin_count = 0usize;
+
+    for call in calls {
+        let f_hz = (call.f_peak_khz.max(0.25)) * 1000.0;
+        let sl = if call.domain == TaxonDomain::BatChiroptera {
+            sl_bat
+        } else {
+            atmo.bird_source_level_db_at_1m + 20.0
+        };
+        let lambda_m = c / f_hz;
+        let wavelength_mm = lambda_m * 1000.0;
+        let rayleigh_cutoff_diam_mm = (lambda_m / std::f64::consts::PI) * 1000.0;
+        let alpha = iso9613_absorption_db_per_m(
+            f_hz,
+            atmo.temperature_c,
+            atmo.relative_humidity_pct,
+            atmo.pressure_kpa,
+        );
+
+        let small_midge_ts_db = rayleigh_mie_target_strength_db(f_hz, SMALL_MIDGE_R_M, c, r0);
+        let medium_moth_ts_db = rayleigh_mie_target_strength_db(f_hz, MEDIUM_MOTH_R_M, c, r0);
+        let large_beetle_ts_db = rayleigh_mie_target_strength_db(f_hz, LARGE_BEETLE_R_M, c, r0);
+
+        let small_midge_range_m =
+            active_sonar_prey_range_m(f_hz, SMALL_MIDGE_R_M, sl, HEARING_THRESHOLD_DB, atmo);
+        let medium_moth_range_m =
+            active_sonar_prey_range_m(f_hz, MEDIUM_MOTH_R_M, sl, HEARING_THRESHOLD_DB, atmo);
+        let large_beetle_range_m =
+            active_sonar_prey_range_m(f_hz, LARGE_BEETLE_R_M, sl, HEARING_THRESHOLD_DB, atmo);
+
+        let overlap_distance_m = 0.5 * c * (call.duration_ms.max(0.05) * 0.001);
+        let moth_overlap_margin_m = medium_moth_range_m - overlap_distance_m;
+        let moth_reaction_time_ms = (medium_moth_range_m / FLIGHT_SPEED_MPS) * 1000.0;
+
+        let ka_moth = 2.0 * std::f64::consts::PI * f_hz * MEDIUM_MOTH_R_M / c;
+        let moth_scattering_regime = if ka_moth < 0.5 {
+            "Rayleigh-Limited".to_string()
+        } else if ka_moth <= 1.5 {
+            "Mie-Transition".to_string()
+        } else {
+            "Geometric-Optimal".to_string()
+        };
+
+        if call.domain == TaxonDomain::BatChiroptera {
+            bat_count += 1;
+            midge_sum += small_midge_range_m;
+            moth_sum += medium_moth_range_m;
+            beetle_sum += large_beetle_range_m;
+            max_moth = max_moth.max(medium_moth_range_m);
+            cutoff_sum += rayleigh_cutoff_diam_mm;
+            if moth_overlap_margin_m > 0.0 {
+                positive_margin_count += 1;
+            }
+        }
+
+        profiles.push(CallPreySonarProfile {
+            call_id: call.id,
+            species_code: call.primary_code().to_string(),
+            domain: call.domain.label().to_string(),
+            peak_freq_khz: call.f_peak_khz,
+            wavelength_mm,
+            rayleigh_cutoff_diam_mm,
+            absorption_db_per_m: alpha,
+            small_midge_ts_db,
+            medium_moth_ts_db,
+            large_beetle_ts_db,
+            small_midge_range_m,
+            medium_moth_range_m,
+            large_beetle_range_m,
+            overlap_distance_m,
+            moth_overlap_margin_m,
+            moth_reaction_time_ms,
+            moth_scattering_regime,
+        });
+    }
+
+    let denom = bat_count.max(1) as f64;
+    PreySonarSummary {
+        hearing_threshold_db_spl: HEARING_THRESHOLD_DB,
+        reference_source_level_db_spl: sl_bat,
+        flight_speed_mps: FLIGHT_SPEED_MPS,
+        bat_calls_analyzed: bat_count,
+        mean_small_midge_range_m: if bat_count > 0 { midge_sum / denom } else { 0.0 },
+        mean_medium_moth_range_m: if bat_count > 0 { moth_sum / denom } else { 0.0 },
+        mean_large_beetle_range_m: if bat_count > 0 { beetle_sum / denom } else { 0.0 },
+        max_medium_moth_range_m: max_moth,
+        mean_rayleigh_cutoff_diam_mm: if bat_count > 0 { cutoff_sum / denom } else { 0.0 },
+        positive_moth_margin_share: if bat_count > 0 {
+            positive_margin_count as f64 / denom
+        } else {
+            0.0
+        },
+        call_profiles: profiles,
+    }
+}
+
+pub fn format_prey_sonar_csv(summary: &PreySonarSummary) -> String {
+    let mut out = String::from(
+        "call_id,species_code,domain,peak_freq_khz,wavelength_mm,rayleigh_cutoff_diam_mm,absorption_db_per_m,small_midge_ts_db,medium_moth_ts_db,large_beetle_ts_db,small_midge_range_m,medium_moth_range_m,large_beetle_range_m,overlap_distance_m,moth_overlap_margin_m,moth_reaction_time_ms,moth_scattering_regime\r\n",
+    );
+    for p in &summary.call_profiles {
+        out.push_str(&format!(
+            "{},{},{},{:.3},{:.3},{:.3},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.1},{}\r\n",
+            p.call_id,
+            csv_escape(&p.species_code),
+            csv_escape(&p.domain),
+            p.peak_freq_khz,
+            p.wavelength_mm,
+            p.rayleigh_cutoff_diam_mm,
+            p.absorption_db_per_m,
+            p.small_midge_ts_db,
+            p.medium_moth_ts_db,
+            p.large_beetle_ts_db,
+            p.small_midge_range_m,
+            p.medium_moth_range_m,
+            p.large_beetle_range_m,
+            p.overlap_distance_m,
+            p.moth_overlap_margin_m,
+            p.moth_reaction_time_ms,
+            csv_escape(&p.moth_scattering_regime),
+        ));
+    }
+    out
+}
+
+pub fn export_prey_sonar_csv(path: &Path, summary: &PreySonarSummary) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating prey sonar CSV directory: {e}"))?;
+        }
+    }
+    fs::write(path, format_prey_sonar_csv(summary))
+        .map_err(|e| format!("Write prey sonar CSV failed: {e}"))
+}
+
 pub fn build_recording_inspection_report(
     source_name: &str,
     sample_rate_hz: u32,
@@ -1913,6 +2180,7 @@ pub fn build_recording_inspection_report_with_conditions(
     let atmospheric_detection = compute_atmospheric_detection_summary(calls, atmo);
     let echolocation_kinematics = compute_echolocation_kinematics(calls, atmo);
     let niche_partitioning = compute_acoustic_niche_partitioning(calls);
+    let prey_sonar = compute_prey_sonar_audit(calls, atmo);
     let bat_calls = calls
         .iter()
         .filter(|c| c.domain == TaxonDomain::BatChiroptera)
@@ -1952,6 +2220,7 @@ pub fn build_recording_inspection_report_with_conditions(
         atmospheric_detection,
         echolocation_kinematics,
         niche_partitioning,
+        prey_sonar,
         guano: guano.cloned(),
         soundscape_indices: indices.clone(),
         cluster_report: clusters.clone(),
@@ -2272,5 +2541,70 @@ mod tests {
         assert!(csv.contains("SUMMARY,COMMUNITY,ALL"));
         assert!(csv.contains("TAXON,"));
         assert!(csv.contains("PAIR,"));
+    }
+
+    #[test]
+    fn prey_sonar_rayleigh_mie_scaling_and_two_way_equation_are_exact() {
+        let cond = AtmosphericAcousticConditions::default();
+        let c = speed_of_sound_m_per_s(
+            cond.temperature_c,
+            cond.relative_humidity_pct,
+            cond.pressure_kpa,
+        );
+        // Deep Rayleigh regime (ka << 1): doubling frequency raises TS by ~12.04 dB (f^4 scaling)
+        let ts_2k = rayleigh_mie_target_strength_db(2_000.0, 0.001, c, 0.1);
+        let ts_4k = rayleigh_mie_target_strength_db(4_000.0, 0.001, c, 0.1);
+        assert!(
+            ((ts_4k - ts_2k) - 12.0412).abs() < 0.05,
+            "Rayleigh f^4 scaling expected +12.04 dB, got {}",
+            ts_4k - ts_2k
+        );
+
+        // Geometric limit (ka >> 1): TS approaches 10*log10(a^2 / (4*r0^2))
+        let ts_geom = rayleigh_mie_target_strength_db(200_000.0, 0.020, c, 0.1);
+        let expected_geom = 10.0 * ((0.020_f64 * 0.020) / (4.0 * 0.1 * 0.1)).log10();
+        assert!((ts_geom - expected_geom).abs() < 0.01);
+
+        // Two-way active sonar equation exact residual check at 40 kHz for 6 mm moth
+        let f_hz = 40_000.0;
+        let r_moth = active_sonar_prey_range_m(f_hz, 0.006, 110.0, 20.0, &cond);
+        let r_midge = active_sonar_prey_range_m(f_hz, 0.002, 110.0, 20.0, &cond);
+        let r_beetle = active_sonar_prey_range_m(f_hz, 0.015, 110.0, 20.0, &cond);
+        assert!(r_midge > 0.2 && r_midge < r_moth && r_moth < r_beetle);
+
+        let ts_moth = rayleigh_mie_target_strength_db(f_hz, 0.006, c, 0.1);
+        let alpha = iso9613_absorption_db_per_m(
+            f_hz,
+            cond.temperature_c,
+            cond.relative_humidity_pct,
+            cond.pressure_kpa,
+        );
+        let el_at_r =
+            110.0 + ts_moth - 40.0 * (r_moth / 0.1).log10() - 2.0 * alpha * (r_moth - 0.1);
+        assert!(
+            (el_at_r - 20.0).abs() < 1e-3,
+            "Two-way sonar equation residual failed: EL={el_at_r}"
+        );
+
+        // Full recording audit + CSV formatting
+        let rec = synthesize_preset(BuiltinPreset::B1MyluFeedingBuzz);
+        let spec = compute_stft(
+            &rec.samples,
+            rec.sample_rate_hz,
+            StftConfig {
+                fft_size: 512,
+                hop_size: 64,
+                ..Default::default()
+            },
+        );
+        let calls = extract_calls(&rec.samples, &spec, DetectorConfig::default());
+        let sonar = compute_prey_sonar_audit(&calls, &cond);
+        assert!(sonar.bat_calls_analyzed > 0);
+        assert!(sonar.mean_small_midge_range_m < sonar.mean_medium_moth_range_m);
+        assert!(sonar.mean_medium_moth_range_m < sonar.mean_large_beetle_range_m);
+        assert!((0.0..=1.0).contains(&sonar.positive_moth_margin_share));
+        let csv = format_prey_sonar_csv(&sonar);
+        assert!(csv.contains("rayleigh_cutoff_diam_mm,absorption_db_per_m,small_midge_ts_db"));
+        assert!(csv.lines().count() >= 2);
     }
 }

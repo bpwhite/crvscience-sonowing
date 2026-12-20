@@ -80,7 +80,7 @@ cargo run --release -- classifier-diag --snr-list 8.0,12.0,16.0,20.0 --out-dir e
 | `--skip-hub` | `false` | Bypass Startup Calibration Hub directly into workstation |
 | `--db <PATH>` | `sonowing_sessions.sqlite3` | SQLite WAL session repository path |
 | `--headless-screenshot <PATH>` | — | Render `1600x1000` offscreen RGBA PNG (`--screenshot-view 1\|2\|3`) |
-| `inspect <FILE>` | `--snr-db 12.0` | Headless STFT, morphometrics, bout rhythm/IPI CV, ISO 9613-1 atmospheric attenuation/range (`--temp-c`, `--rh-pct`, `--atmo-csv-out`), Schnitzler-Kalko overlap/OFW/Doppler kinematics (`--kinematics-csv-out`), Krause/Pianka acoustic niche partitioning & Gabor TBP (`--niche-csv-out`), harmonics, MFCC/UMAP, Raven/CSV/JSON/SQLite |
+| `inspect <FILE>` | `--snr-db 12.0` | Headless STFT, morphometrics, bout rhythm/IPI CV, ISO 9613-1 atmospheric attenuation/range (`--temp-c`, `--rh-pct`, `--atmo-csv-out`), Schnitzler-Kalko overlap/OFW/Doppler kinematics (`--kinematics-csv-out`), Krause/Pianka acoustic niche partitioning & Gabor TBP (`--niche-csv-out`), Rayleigh-Mie two-way active prey sonar horizons (`--sonar-csv-out`), harmonics, MFCC/UMAP, Raven/CSV/JSON/SQLite |
 | `batch <DIR>` | `--out-dir sonowing_batch_out` | Rayon parallel batch scan (`batch_manifest_summary.csv` + `.json`, optional `--json-reports` per file) |
 | `record-mic` | `--seconds 3.0 --ultrasonic` | Capture live hardware UAC2 or `--simulated` audio to GUANO WAV |
 | `transcode <FILE>` | `--mode te10` | Export audible `48 kHz` WAV (`te10`, `te20`, `heterodyne`, `fdiv`) |
@@ -89,7 +89,7 @@ cargo run --release -- classifier-diag --snr-list 8.0,12.0,16.0,20.0 --out-dir e
 
 ## Validation Suite & Empirical Metrics
 
-Run `$env:CARGO_BUILD_JOBS='4'; cargo test --all-targets` (`38` unit tests in `src/lib.rs`, `3` in `src/main.rs`, `10` integration tests in `tests/bioacoustic_suite.rs`):
+Run `$env:CARGO_BUILD_JOBS='4'; cargo test --all-targets` (`39` unit tests in `src/lib.rs`, `4` in `src/main.rs`, `10` integration tests in `tests/bioacoustic_suite.rs`):
 
 | Test | Verified Metric / Outcome |
 |---|---|
@@ -103,6 +103,7 @@ Run `$env:CARGO_BUILD_JOBS='4'; cargo test --all-targets` (`38` unit tests in `s
 | `exporters::tests::iso9613_absorption_and_active_space_range_are_physically_consistent` | ISO 9613-1 ultrasonic absorption (`4–80 kHz`), spherical+absorption active-space range inversion & CSV export |
 | `exporters::tests::echolocation_kinematics_computes_overlap_window_doppler_and_clutter_guilds` | Humid-air speed of sound `c(T,RH)`, pulse-echo overlap zone `c·d/2`, OFW, Doppler sensitivity & clutter-guild CSV export |
 | `exporters::tests::acoustic_niche_partitioning_computes_pianka_overlap_tbp_and_csv` | Krause/Pianka spectral niche overlap `O_jk`, partitioning index `1 - O_jk`, Gabor Time-Bandwidth Product (`TBP`) & jamming-risk CSV export |
+| `exporters::tests::prey_sonar_rayleigh_mie_scaling_and_two_way_equation_are_exact` | Rayleigh-Mie insect target strength (`f^4` Rayleigh & geometric saturation), two-way active sonar prey detection horizons (`2/6/15 mm`) & overlap margin CSV export |
 | `tests/bioacoustic_suite.rs` | Parseval FFT (`1.0`), `MYLU`/`RHFE`/`COTO`/`A1`/`A4` detection, MFCC/UMAP, Raven TSV, SQLite WAL roundtrip |
 
 ## Citation & CRV Science Apps Hub

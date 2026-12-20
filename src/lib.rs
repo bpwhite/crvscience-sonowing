@@ -36,10 +36,11 @@ pub mod ultrasonic_audio;
 pub mod wav_guano;
 
 pub use exporters::{
-    analyze_call_bouts, build_recording_inspection_report, compute_acoustic_band_budget,
-    compute_guild_biodiversity, evaluate_batch_classifier_diagnostic,
-    export_classifier_diagnostic_files, export_recording_inspection_json,
-    format_classifier_diagnostic_csv, AcousticBandEnergyBudget, BatchClassifierDiagnosticReport,
-    CallSequenceBout, ConfusionMatrixCell, GuildBiodiversitySummary, PresetSnrDiagnosticRow,
-    RecordingInspectionReport,
+    active_sonar_prey_range_m, analyze_call_bouts, build_recording_inspection_report,
+    compute_acoustic_band_budget, compute_guild_biodiversity, compute_prey_sonar_audit,
+    evaluate_batch_classifier_diagnostic, export_classifier_diagnostic_files,
+    export_prey_sonar_csv, export_recording_inspection_json, format_classifier_diagnostic_csv,
+    format_prey_sonar_csv, rayleigh_mie_target_strength_db, AcousticBandEnergyBudget,
+    BatchClassifierDiagnosticReport, CallPreySonarProfile, CallSequenceBout, ConfusionMatrixCell,
+    GuildBiodiversitySummary, PresetSnrDiagnosticRow, PreySonarSummary, RecordingInspectionReport,
 };

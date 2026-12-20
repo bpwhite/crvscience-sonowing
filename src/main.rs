@@ -28,10 +28,11 @@ use sonowing::dsp::{compute_stft, StftConfig};
 use sonowing::exporters::{
     build_recording_inspection_report, build_recording_inspection_report_with_conditions,
     compute_acoustic_niche_partitioning, compute_atmospheric_detection_summary,
-    compute_echolocation_kinematics, csv_escape, export_acoustic_niche_csv,
-    export_atmospheric_detection_csv, export_classifier_diagnostic_files,
-    export_echolocation_kinematics_csv, export_recording_inspection_json, write_calls_csv,
-    write_raven_selection_table, AtmosphericAcousticConditions,
+    compute_echolocation_kinematics, compute_prey_sonar_audit, csv_escape,
+    export_acoustic_niche_csv, export_atmospheric_detection_csv,
+    export_classifier_diagnostic_files, export_echolocation_kinematics_csv, export_prey_sonar_csv,
+    export_recording_inspection_json, write_calls_csv, write_raven_selection_table,
+    AtmosphericAcousticConditions,
 };
 use sonowing::gui::{load_any_bioacoustic_path, render_headless_screenshot, SonoWingApp};
 use sonowing::harmonic_tracker::analyze_harmonic_stacks;
@@ -105,6 +106,9 @@ enum Commands {
         /// Optional output path for Krause/Pianka acoustic niche partitioning, TBP & jamming-risk CSV.
         #[arg(long)]
         niche_csv_out: Option<PathBuf>,
+        /// Optional output path for Rayleigh-Mie active sonar prey-detection horizon & overlap-margin CSV.
+        #[arg(long)]
+        sonar_csv_out: Option<PathBuf>,
         /// Ambient air temperature in °C for ISO 9613-1 ultrasonic atmospheric absorption.
         #[arg(long, default_value_t = 20.0)]
         temp_c: f64,
@@ -266,6 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             atmo_csv_out,
             kinematics_csv_out,
             niche_csv_out,
+            sonar_csv_out,
             temp_c,
             rh_pct,
             save_slot,
@@ -285,6 +290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 atmo_csv_out.as_deref(),
                 kinematics_csv_out.as_deref(),
                 niche_csv_out.as_deref(),
+                sonar_csv_out.as_deref(),
                 &atmo_cond,
                 save_slot.as_deref(),
                 &cli.db,
@@ -456,6 +462,7 @@ fn run_inspect(
     atmo_csv_out: Option<&Path>,
     kinematics_csv_out: Option<&Path>,
     niche_csv_out: Option<&Path>,
+    sonar_csv_out: Option<&Path>,
     atmo_cond: &AtmosphericAcousticConditions,
     save_slot: Option<&str>,
     db_path: &Path,
@@ -612,6 +619,24 @@ fn run_inspect(
             niche_summary.taxon_count,
             niche_summary.pair_count,
             np.display()
+        );
+    }
+    let sonar_summary = compute_prey_sonar_audit(&calls, atmo_cond);
+    println!(
+        "Prey Sonar  : Midge(2mm)={:.2}m | Moth(6mm)={:.2}m (max {:.2}m) | Beetle(15mm)={:.2}m | Cutoff={:.1}mm | PosMargin={:.0}%",
+        sonar_summary.mean_small_midge_range_m,
+        sonar_summary.mean_medium_moth_range_m,
+        sonar_summary.max_medium_moth_range_m,
+        sonar_summary.mean_large_beetle_range_m,
+        sonar_summary.mean_rayleigh_cutoff_diam_mm,
+        sonar_summary.positive_moth_margin_share * 100.0,
+    );
+    if let Some(sp) = sonar_csv_out {
+        export_prey_sonar_csv(sp, &sonar_summary)?;
+        println!(
+            "Wrote Rayleigh-Mie prey sonar CSV ({} calls) -> {}",
+            sonar_summary.call_profiles.len(),
+            sp.display()
         );
     }
     if let Some(jp) = json_out {
@@ -904,6 +929,38 @@ mod tests {
                 assert!(json_reports);
             }
             other => panic!("Expected Batch, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cli_parses_inspect_sonar_csv_out_flag() {
+        use clap::Parser;
+        let parsed = super::Cli::try_parse_from([
+            "sonowing",
+            "inspect",
+            "demo.wav",
+            "--sonar-csv-out",
+            "sonar.csv",
+            "--temp-c",
+            "18.0",
+            "--rh-pct",
+            "70.0",
+        ])
+        .expect("clap parses inspect --sonar-csv-out");
+        match parsed.command {
+            Some(super::Commands::Inspect {
+                file,
+                sonar_csv_out,
+                temp_c,
+                rh_pct,
+                ..
+            }) => {
+                assert_eq!(file, std::path::PathBuf::from("demo.wav"));
+                assert_eq!(sonar_csv_out, Some(std::path::PathBuf::from("sonar.csv")));
+                assert!((temp_c - 18.0).abs() < 1e-6);
+                assert!((rh_pct - 70.0).abs() < 1e-6);
+            }
+            other => panic!("Expected Inspect, got {:?}", other),
         }
     }
 }
